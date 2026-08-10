@@ -169,6 +169,42 @@ describe('GET /internal/health/detailed', () => {
     expect(typeof body.groqConfigured).toBe('boolean');
   });
 
+  // Regression coverage for the production finding: Integration Health
+  // read Monthly Invoice Notice / KanCare Billing Reminder as "Not
+  // configured" even when recipients and Gmail were both genuinely fine —
+  // the two jobs simply hadn't reached their first scheduled run since
+  // audit-tracking for them was added. See docs/INTEGRATION_HEALTH.md's
+  // 2026-08-10 entry (MiCasaCRM-workers) for the full story.
+  it('reports all four scheduled-job *Configured flags true when recipients and Gmail are both present (the default test env)', async () => {
+    const env = createTestEnv();
+    await connectRealm(env);
+    const token = await signTestAssertion(env.FINANCE_INTERNAL_SECRET!, {
+      sub: 'admin@example.com', org: 'micasa', role: 'admin', permissions: ['finance.connectionHealth.view']
+    });
+    const res = await app.fetch(req('/health/detailed', { headers: { 'X-Service-Assertion': token } }), env);
+    const body = JSON.parse(await res.text());
+    expect(body.overdueCheckConfigured).toBe(true);
+    expect(body.thirtyDayAlertConfigured).toBe(true);
+    expect(body.monthlyInvoicesConfigured).toBe(true);
+    expect(body.kancareReminderConfigured).toBe(true);
+  });
+
+  it('reports the scheduled-job *Configured flags false when Gmail credentials are missing', async () => {
+    const env = createTestEnv();
+    env.GMAIL_CLIENT_ID = undefined;
+    env.GMAIL_CLIENT_SECRET = undefined;
+    env.GMAIL_REFRESH_TOKEN = undefined;
+    await connectRealm(env);
+    const token = await signTestAssertion(env.FINANCE_INTERNAL_SECRET!, {
+      sub: 'admin@example.com', org: 'micasa', role: 'admin', permissions: ['finance.connectionHealth.view']
+    });
+    const res = await app.fetch(req('/health/detailed', { headers: { 'X-Service-Assertion': token } }), env);
+    const body = JSON.parse(await res.text());
+    expect(body.gmailConfigured).toBe(false);
+    expect(body.monthlyInvoicesConfigured).toBe(false);
+    expect(body.kancareReminderConfigured).toBe(false);
+  });
+
   // Doubles as an honest "last token refresh" signal on the CRM's
   // Integration Health page (see MiCasaCRM-workers'
   // checkQuickBooksConnection) — a real, live-fetched fact, never a guess.

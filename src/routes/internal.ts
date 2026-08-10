@@ -21,6 +21,7 @@ import { groqChatCompletion, GroqError, type ChatMessage } from '../lib/groq';
 import { sendEmail } from '../lib/gmail';
 import { dollarsToCents, centsToDollars, sumCents } from '../lib/money';
 import { getActiveCustomerNames, getResidentRates } from './qboApi';
+import { validateRecipients } from '../lib/reports';
 
 export const internalRoutes = new Hono<AppEnv>();
 
@@ -99,23 +100,42 @@ internalRoutes.get('/health/detailed', requireServicePermission('finance.connect
   // future expiry timestamp means a refresh genuinely happened recently —
   // never a token/refresh-token value itself, only the expiry instant.
   const connection = realmId ? await new TokenRepository(c.env).getConnection(realmId) : null;
-  const [lastOverdueCheckRun, last30DayAlertRun, lastMonthlyInvoicesRun, lastKanCareReminderRun] = await Promise.all([
+  const gmailConfigured = Boolean(c.env.GMAIL_CLIENT_ID && c.env.GMAIL_CLIENT_SECRET && c.env.GMAIL_REFRESH_TOKEN);
+  const [lastOverdueCheckRun, last30DayAlertRun, lastMonthlyInvoicesRun, lastKanCareReminderRun, { hasRecipients }] = await Promise.all([
     lastScheduledRunSummary(c.env, 'scheduled_overdue_check_succeeded', 'scheduled_overdue_check_failed'),
     lastScheduledRunSummary(c.env, 'scheduled_30_day_alert_succeeded', 'scheduled_30_day_alert_failed'),
     lastScheduledRunSummary(c.env, 'scheduled_monthly_invoices_succeeded', 'scheduled_monthly_invoices_failed'),
-    lastScheduledRunSummary(c.env, 'scheduled_kancare_reminder_succeeded', 'scheduled_kancare_reminder_failed')
+    lastScheduledRunSummary(c.env, 'scheduled_kancare_reminder_succeeded', 'scheduled_kancare_reminder_failed'),
+    // Cheap presence check (one D1 read, no network call — same discipline
+    // as groqConfigured below never spending real usage on page load) so
+    // Integration Health can tell "genuinely not configured" apart from
+    // "configured correctly, just hasn't reached its first scheduled run
+    // yet" for the 4 jobs below, instead of collapsing both into
+    // "not_configured." See scheduled-job status handling in
+    // MiCasaCRM-workers/src/lib/integrationHealth.ts.
+    validateRecipients(c.env)
   ]);
+  // Every one of the 4 scheduled jobs shares the same two prerequisites
+  // (a configured recipient list, Gmail credentials present) — no job has
+  // its own separate config surface today, so one combined flag is
+  // accurate for all four rather than four independent (currently
+  // identical) checks.
+  const scheduledJobsConfigured = hasRecipients && gmailConfigured;
   return c.json({
     oauthConnected: !!realmId,
     reconnectionRequired: !realmId,
     intuitConfigured: Boolean(c.env.INTUIT_CLIENT_ID && c.env.INTUIT_CLIENT_SECRET),
-    gmailConfigured: Boolean(c.env.GMAIL_CLIENT_ID && c.env.GMAIL_CLIENT_SECRET && c.env.GMAIL_REFRESH_TOKEN),
+    gmailConfigured,
     groqConfigured: Boolean(c.env.GROQ_API_KEY),
     accessTokenExpiresAt: connection?.bundle.access_token_expires_at ?? null,
     lastOverdueCheckRun,
     last30DayAlertRun,
     lastMonthlyInvoicesRun,
-    lastKanCareReminderRun
+    lastKanCareReminderRun,
+    overdueCheckConfigured: scheduledJobsConfigured,
+    thirtyDayAlertConfigured: scheduledJobsConfigured,
+    monthlyInvoicesConfigured: scheduledJobsConfigured,
+    kancareReminderConfigured: scheduledJobsConfigured
   });
 });
 

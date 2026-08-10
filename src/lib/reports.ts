@@ -259,7 +259,7 @@ export interface ScheduledJobDiagnostic {
 
 // Validates recipients exactly like diagnoseOverdueDigest above — shared
 // here rather than duplicated a third/fourth time.
-async function validateRecipients(env: Env): Promise<{ recipients: string; hasRecipients: boolean }> {
+export async function validateRecipients(env: Env): Promise<{ recipients: string; hasRecipients: boolean }> {
   const recipients = await getRecipientEmails(env);
   const recipientList = recipients.split(',').map(r => r.trim()).filter(Boolean);
   const hasRecipients = recipientList.length > 0 && recipientList.every(r => EMAIL_RE.test(r));

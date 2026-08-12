@@ -25,6 +25,13 @@ export type AuditAction =
   | 'finance_invoice_created'
   | 'finance_payment_recorded'
   | 'finance_invoice_reminder_requested'
+  // Recorded whenever an Admin changes a resident's billing method, rate(s),
+  // or move-in/move-out dates (see billingProfiles.ts / internal.ts's
+  // /customers/:id/billing-profile). metadata carries only the before/after
+  // billing_method and rate/date values plus the caller's email — never any
+  // resident clinical/medical information (there is none in this table to
+  // begin with).
+  | 'finance_billing_profile_updated'
   // Integration Health's "Send test email" action (Admin-only, explicit
   // confirmation required — see routes/internal.ts's /gmail/test-send).
   | 'gmail_test_send_succeeded'

@@ -22,6 +22,8 @@ import { sendEmail } from '../lib/gmail';
 import { dollarsToCents, centsToDollars, sumCents } from '../lib/money';
 import { getActiveCustomerNames, getResidentRates } from './qboApi';
 import { validateRecipients } from '../lib/reports';
+import { calculateInvoiceLine, currentBillingPeriod, isValidDateOnly, type BillingMethod } from '../lib/billingCalculator';
+import { getBillingProfile, getAllBillingProfiles, upsertBillingProfile, type BillingProfileInput } from '../lib/billingProfiles';
 
 export const internalRoutes = new Hono<AppEnv>();
 
@@ -402,6 +404,89 @@ internalRoutes.post('/customers/confirm', requireServicePermission('finance.cust
 });
 
 // ---------------------------------------------------------------------------
+// Billing profiles — how each resident's monthly invoice amount is
+// calculated. See lib/billingCalculator.ts (the calculation) and
+// lib/billingProfiles.ts (the D1 access layer). A customer with no row here
+// falls back to the legacy "copy last invoice amount" behavior in
+// /invoices/prepare below, so existing residents' invoicing is completely
+// unaffected until an Admin explicitly sets up a profile for them.
+// ---------------------------------------------------------------------------
+
+const BILLING_METHODS: BillingMethod[] = ['flat_monthly', 'daily_rate', 'manual'];
+
+function isPositiveIntCents(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0;
+}
+
+function validateBillingProfileInput(body: unknown): { ok: true; input: BillingProfileInput } | { ok: false; error: string } {
+  if (typeof body !== 'object' || body === null) return { ok: false, error: 'Request body is required' };
+  const b = body as Record<string, unknown>;
+
+  if (typeof b.billingMethod !== 'string' || !BILLING_METHODS.includes(b.billingMethod as BillingMethod)) {
+    return { ok: false, error: 'billingMethod must be one of flat_monthly, daily_rate, manual' };
+  }
+  const billingMethod = b.billingMethod as BillingMethod;
+
+  const monthlyRateCents = b.monthlyRateCents === undefined || b.monthlyRateCents === null ? null : b.monthlyRateCents;
+  const dailyRateCents = b.dailyRateCents === undefined || b.dailyRateCents === null ? null : b.dailyRateCents;
+  const moveInDate = b.moveInDate === undefined || b.moveInDate === null ? null : b.moveInDate;
+  const moveOutDate = b.moveOutDate === undefined || b.moveOutDate === null ? null : b.moveOutDate;
+
+  if (billingMethod === 'flat_monthly') {
+    if (!isPositiveIntCents(monthlyRateCents)) return { ok: false, error: 'monthlyRateCents must be a positive integer number of cents for flat_monthly' };
+  }
+  if (billingMethod === 'daily_rate') {
+    if (!isPositiveIntCents(dailyRateCents)) return { ok: false, error: 'dailyRateCents must be a positive integer number of cents for daily_rate' };
+    if (moveInDate !== null && !isValidDateOnly(moveInDate)) return { ok: false, error: 'moveInDate must be a valid YYYY-MM-DD date' };
+  }
+  if (moveOutDate !== null && !isValidDateOnly(moveOutDate)) return { ok: false, error: 'moveOutDate must be a valid YYYY-MM-DD date' };
+  if (moveInDate !== null && typeof moveInDate !== 'string') return { ok: false, error: 'moveInDate must be a string' };
+
+  return {
+    ok: true,
+    input: {
+      billingMethod,
+      monthlyRateCents: monthlyRateCents as number | null,
+      dailyRateCents: dailyRateCents as number | null,
+      moveInDate: moveInDate as string | null,
+      moveOutDate: moveOutDate as string | null
+    }
+  };
+}
+
+internalRoutes.get('/customers/:id/billing-profile', requireServicePermission('finance.billingProfile.view'), async c => {
+  const id = c.req.param('id');
+  const profile = await getBillingProfile(c.env, id);
+  return c.json({ profile });
+});
+
+internalRoutes.put('/customers/:id/billing-profile', requireServicePermission('finance.billingProfile.manage'), async c => {
+  const id = c.req.param('id');
+  const assertion = c.get('serviceAssertion')!;
+  const body = await c.req.json().catch(() => null);
+  const validated = validateBillingProfileInput(body);
+  if (!validated.ok) return c.json({ error: validated.error }, 400);
+
+  const before = await getBillingProfile(c.env, id);
+  const after = await upsertBillingProfile(c.env, id, validated.input, assertion.sub);
+
+  await recordAuditEvent(c.env, {
+    actor: null,
+    action: 'finance_billing_profile_updated',
+    target: id,
+    metadata: {
+      callerEmail: assertion.sub,
+      before: before
+        ? { billingMethod: before.billingMethod, monthlyRateCents: before.monthlyRateCents, dailyRateCents: before.dailyRateCents, moveInDate: before.moveInDate, moveOutDate: before.moveOutDate }
+        : null,
+      after: { billingMethod: after.billingMethod, monthlyRateCents: after.monthlyRateCents, dailyRateCents: after.dailyRateCents, moveInDate: after.moveInDate, moveOutDate: after.moveOutDate }
+    }
+  });
+
+  return c.json({ profile: after });
+});
+
+// ---------------------------------------------------------------------------
 // Invoices
 // ---------------------------------------------------------------------------
 
@@ -520,16 +605,30 @@ internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoi
     const billingPeriod = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
     const invoiceDate = new Date(today.getFullYear(), today.getMonth(), 20).toISOString().split('T')[0]!;
     const dueDate = new Date(today.getFullYear(), today.getMonth() + 1, 1).toISOString().split('T')[0]!;
+    const calculationPeriod = currentBillingPeriod(today);
 
-    const [custData, invoicedCustomerIds, ratesCents] = await Promise.all([
+    const [custData, invoicedCustomerIds, ratesCents, billingProfiles] = await Promise.all([
       qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100'),
       getInvoicedCustomerIdsThisMonth(c.env, realmId),
-      getResidentRatesByCustomerId(c.env, realmId)
+      getResidentRatesByCustomerId(c.env, realmId),
+      getAllBillingProfiles(c.env)
     ]);
 
     const customers = (custData.QueryResponse?.Customer ?? []) as QboCustomer[];
 
-    const proposed: { customerId: string; customerName: string; amount: number; invoiceDate: string; dueDate: string }[] = [];
+    const proposed: {
+      customerId: string;
+      customerName: string;
+      amount: number;
+      invoiceDate: string;
+      dueDate: string;
+      billingMethod: BillingMethod | 'legacy_flat';
+      qty: number | null;
+      unitPrice: number | null;
+      description: string | null;
+      billablePeriod: { start: string; end: string } | null;
+      warning?: string;
+    }[] = [];
     const skipped: { customerName: string; reason: string }[] = [];
     const errors: string[] = [];
     const seenCustomerIds = new Set<string>();
@@ -538,8 +637,6 @@ internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoi
       const customerName = cu.DisplayName || cu.FullyQualifiedName;
       const customerId = cu.Id;
       if (!customerName || !customerId) continue; // not a resolvable billing record — not proposed, not skipped
-      const rateCents = ratesCents.get(customerId);
-      if (rateCents === undefined) continue; // no billing history for this customer — nothing to propose
 
       if (invoicedCustomerIds.has(customerId)) {
         skipped.push({ customerName, reason: 'Already invoiced this month' });
@@ -549,12 +646,63 @@ internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoi
         errors.push(`Duplicate customer ${customerName} returned by QuickBooks — duplicate-period detection is uncertain.`);
         continue;
       }
+
+      const profile = billingProfiles.get(customerId) ?? null;
+
+      if (profile) {
+        // Explicitly configured billing profile — this is the only
+        // calculation path that ever runs; the legacy last-invoice-amount
+        // lookup below is never consulted once a customer has a profile.
+        const outcome = calculateInvoiceLine(profile, calculationPeriod);
+        if (outcome.status === 'ready') {
+          seenCustomerIds.add(customerId);
+          proposed.push({
+            customerId,
+            customerName,
+            amount: centsToDollars(outcome.calculation.amountCents),
+            invoiceDate,
+            dueDate,
+            billingMethod: outcome.calculation.billingMethod,
+            qty: outcome.calculation.qty,
+            unitPrice: outcome.calculation.unitPriceCents !== null ? centsToDollars(outcome.calculation.unitPriceCents) : null,
+            description: outcome.calculation.description,
+            billablePeriod: outcome.calculation.billablePeriod
+          });
+        } else if (outcome.status === 'excluded') {
+          skipped.push({ customerName, reason: outcome.reason });
+        } else {
+          skipped.push({ customerName, reason: `Needs billing review: ${outcome.reason}` });
+        }
+        continue;
+      }
+
+      // No billing profile configured for this customer at all — fall back
+      // to the pre-existing "copy the most recent invoice amount forward"
+      // behavior exactly as before, so nothing changes for any resident an
+      // Admin hasn't explicitly migrated to a billing profile yet.
+      const rateCents = ratesCents.get(customerId);
+      if (rateCents === undefined) {
+        skipped.push({ customerName, reason: 'Needs billing review: No billing profile or invoice history found' });
+        continue;
+      }
       if (!Number.isFinite(rateCents) || rateCents <= 0) {
         skipped.push({ customerName, reason: 'Invalid billing amount' });
         continue;
       }
       seenCustomerIds.add(customerId);
-      proposed.push({ customerId, customerName, amount: centsToDollars(rateCents), invoiceDate, dueDate });
+      proposed.push({
+        customerId,
+        customerName,
+        amount: centsToDollars(rateCents),
+        invoiceDate,
+        dueDate,
+        billingMethod: 'legacy_flat',
+        qty: null,
+        unitPrice: null,
+        description: null,
+        billablePeriod: null,
+        warning: 'No billing profile configured — using amount from most recent invoice'
+      });
     }
 
     const proposedTotalCents = sumCents(proposed.map(p => dollarsToCents(p.amount)));
@@ -567,6 +715,10 @@ internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoi
   }
 });
 
+function isPositiveIntLike(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0;
+}
+
 internalRoutes.post('/invoices/create', requireServicePermission('finance.invoices.manage'), async c => {
   const realmId = await requireConnectedRealm(c);
   if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
@@ -575,7 +727,17 @@ internalRoutes.post('/invoices/create', requireServicePermission('finance.invoic
     const body = (await c.req.json()) as {
       confirm?: unknown;
       idempotencyKey?: unknown;
-      preview?: { customerId?: string; customerName?: string; amount?: number; invoiceDate?: string; dueDate?: string }[];
+      preview?: {
+        customerId?: string;
+        customerName?: string;
+        amount?: number;
+        invoiceDate?: string;
+        dueDate?: string;
+        billingMethod?: BillingMethod | 'legacy_flat';
+        qty?: number | null;
+        unitPrice?: number | null;
+        description?: string | null;
+      }[];
     };
     if (body.confirm !== true) return c.json({ error: 'confirm:true is required' }, 400);
     if (typeof body.idempotencyKey !== 'string' || !body.idempotencyKey) return c.json({ error: 'idempotencyKey is required' }, 400);
@@ -601,10 +763,36 @@ internalRoutes.post('/invoices/create', requireServicePermission('finance.invoic
       if (seenInBatch.has(r.customerId)) { results.push({ name, status: 'skipped', reason: 'Duplicate entry in this batch' }); continue; }
       if (typeof r.amount !== 'number' || !Number.isFinite(r.amount) || r.amount <= 0) { results.push({ name, status: 'skipped', reason: 'Invalid amount' }); continue; }
       if (!r.invoiceDate || !r.dueDate) { results.push({ name, status: 'skipped', reason: 'Missing invoice or due date' }); continue; }
+
+      const isDailyRate = r.billingMethod === 'daily_rate';
+      let qty = 1;
+      let unitPrice = r.amount;
+      if (isDailyRate) {
+        if (!isPositiveIntLike(r.qty) || typeof r.unitPrice !== 'number' || !Number.isFinite(r.unitPrice) || r.unitPrice <= 0) {
+          results.push({ name, status: 'skipped', reason: 'Invalid daily-rate calculation (missing qty/unitPrice)' });
+          continue;
+        }
+        // Amount = Qty x UnitPrice must hold exactly (checked in cents to
+        // avoid any floating-point comparison surprises) — never send QBO
+        // a lump sum whose Qty/UnitPrice don't actually derive it.
+        if (dollarsToCents(r.qty! * r.unitPrice) !== dollarsToCents(r.amount)) {
+          results.push({ name, status: 'skipped', reason: 'Invalid daily-rate calculation (amount does not equal qty × unitPrice)' });
+          continue;
+        }
+        qty = r.qty!;
+        unitPrice = r.unitPrice;
+      }
+
       seenInBatch.add(r.customerId);
       try {
+        const lineDetail: Record<string, unknown> = {
+          Amount: r.amount,
+          DetailType: 'SalesItemLineDetail',
+          SalesItemLineDetail: { ItemRef: roomItem ? { value: roomItem.Id, name: roomItem.Name } : { value: '1', name: 'Services' }, Qty: qty, UnitPrice: unitPrice }
+        };
+        if (r.description) lineDetail.Description = r.description;
         const result = await qbCreate(c.env, realmId, 'invoice', {
-          Line: [{ Amount: r.amount, DetailType: 'SalesItemLineDetail', SalesItemLineDetail: { ItemRef: roomItem ? { value: roomItem.Id, name: roomItem.Name } : { value: '1', name: 'Services' }, Qty: 1, UnitPrice: r.amount } }],
+          Line: [lineDetail],
           CustomerRef: { value: r.customerId },
           TxnDate: r.invoiceDate,
           DueDate: r.dueDate

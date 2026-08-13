@@ -23,7 +23,8 @@ import { dollarsToCents, centsToDollars, sumCents } from '../lib/money';
 import { getActiveCustomerNames, getResidentRates } from './qboApi';
 import { validateRecipients } from '../lib/reports';
 import { calculateInvoiceLine, currentBillingPeriod, isValidDateOnly, type BillingMethod } from '../lib/billingCalculator';
-import { getBillingProfile, getAllBillingProfiles, upsertBillingProfile, type BillingProfileInput } from '../lib/billingProfiles';
+import { getBillingProfile, getAllBillingProfiles, upsertBillingProfile, type BillingProfileInput, type StoredBillingProfile } from '../lib/billingProfiles';
+import { analyzeCustomerBilling, mapQboInvoiceToInput, type BillingAnalysisResult, type InvoiceInput } from '../lib/billingAnalyzer';
 
 export const internalRoutes = new Hono<AppEnv>();
 
@@ -431,6 +432,7 @@ function validateBillingProfileInput(body: unknown): { ok: true; input: BillingP
   const dailyRateCents = b.dailyRateCents === undefined || b.dailyRateCents === null ? null : b.dailyRateCents;
   const moveInDate = b.moveInDate === undefined || b.moveInDate === null ? null : b.moveInDate;
   const moveOutDate = b.moveOutDate === undefined || b.moveOutDate === null ? null : b.moveOutDate;
+  const billingEffectiveDate = b.billingEffectiveDate === undefined || b.billingEffectiveDate === null ? null : b.billingEffectiveDate;
 
   if (billingMethod === 'flat_monthly') {
     if (!isPositiveIntCents(monthlyRateCents)) return { ok: false, error: 'monthlyRateCents must be a positive integer number of cents for flat_monthly' };
@@ -438,6 +440,7 @@ function validateBillingProfileInput(body: unknown): { ok: true; input: BillingP
   if (billingMethod === 'daily_rate') {
     if (!isPositiveIntCents(dailyRateCents)) return { ok: false, error: 'dailyRateCents must be a positive integer number of cents for daily_rate' };
     if (moveInDate !== null && !isValidDateOnly(moveInDate)) return { ok: false, error: 'moveInDate must be a valid YYYY-MM-DD date' };
+    if (billingEffectiveDate !== null && !isValidDateOnly(billingEffectiveDate)) return { ok: false, error: 'billingEffectiveDate must be a valid YYYY-MM-DD date' };
   }
   if (moveOutDate !== null && !isValidDateOnly(moveOutDate)) return { ok: false, error: 'moveOutDate must be a valid YYYY-MM-DD date' };
   if (moveInDate !== null && typeof moveInDate !== 'string') return { ok: false, error: 'moveInDate must be a string' };
@@ -449,7 +452,8 @@ function validateBillingProfileInput(body: unknown): { ok: true; input: BillingP
       monthlyRateCents: monthlyRateCents as number | null,
       dailyRateCents: dailyRateCents as number | null,
       moveInDate: moveInDate as string | null,
-      moveOutDate: moveOutDate as string | null
+      moveOutDate: moveOutDate as string | null,
+      billingEffectiveDate: billingEffectiveDate as string | null
     }
   };
 }
@@ -477,13 +481,228 @@ internalRoutes.put('/customers/:id/billing-profile', requireServicePermission('f
     metadata: {
       callerEmail: assertion.sub,
       before: before
-        ? { billingMethod: before.billingMethod, monthlyRateCents: before.monthlyRateCents, dailyRateCents: before.dailyRateCents, moveInDate: before.moveInDate, moveOutDate: before.moveOutDate }
+        ? { billingMethod: before.billingMethod, monthlyRateCents: before.monthlyRateCents, dailyRateCents: before.dailyRateCents, moveInDate: before.moveInDate, moveOutDate: before.moveOutDate, billingEffectiveDate: before.billingEffectiveDate }
         : null,
-      after: { billingMethod: after.billingMethod, monthlyRateCents: after.monthlyRateCents, dailyRateCents: after.dailyRateCents, moveInDate: after.moveInDate, moveOutDate: after.moveOutDate }
+      after: { billingMethod: after.billingMethod, monthlyRateCents: after.monthlyRateCents, dailyRateCents: after.dailyRateCents, moveInDate: after.moveInDate, moveOutDate: after.moveOutDate, billingEffectiveDate: after.billingEffectiveDate }
     }
   });
 
   return c.json({ profile: after });
+});
+
+// ---------------------------------------------------------------------------
+// Billing analysis — inspects historical QuickBooks invoices to SUGGEST
+// billing profiles instead of requiring an Admin to configure every
+// resident by hand. Entirely read-only itself; the only write path is the
+// explicit bulk-apply action below, which only ever writes a fresh,
+// server-recomputed High-confidence suggestion for a customer with NO
+// existing profile row — an Admin-confirmed profile is never touched, and
+// no invoice is ever created or modified here. See lib/billingAnalyzer.ts
+// for the actual classification logic.
+// ---------------------------------------------------------------------------
+
+async function getInvoiceHistoryByCustomer(env: Env, realmId: string): Promise<Map<string, InvoiceInput[]>> {
+  const data = await qbQuery(env, realmId, 'SELECT * FROM Invoice ORDER BY TxnDate DESC MAXRESULTS 500');
+  const invoices = (data.QueryResponse?.Invoice ?? []) as (QboInvoice & { Line?: unknown })[];
+  const byCustomer = new Map<string, InvoiceInput[]>();
+  for (const raw of invoices) {
+    const customerId = raw.CustomerRef?.value;
+    if (!customerId) continue;
+    const mapped = mapQboInvoiceToInput(raw);
+    if (!mapped) continue;
+    const list = byCustomer.get(customerId) ?? [];
+    list.push(mapped);
+    byCustomer.set(customerId, list);
+  }
+  return byCustomer;
+}
+
+interface ExistingProfileSummary {
+  billingMethod: BillingMethod;
+  monthlyRateCents: number | null;
+  dailyRateCents: number | null;
+  moveInDate: string | null;
+  moveOutDate: string | null;
+  billingEffectiveDate: string | null;
+}
+
+function toExistingProfileSummary(p: StoredBillingProfile): ExistingProfileSummary {
+  return {
+    billingMethod: p.billingMethod,
+    monthlyRateCents: p.monthlyRateCents,
+    dailyRateCents: p.dailyRateCents,
+    moveInDate: p.moveInDate,
+    moveOutDate: p.moveOutDate,
+    billingEffectiveDate: p.billingEffectiveDate
+  };
+}
+
+// A configured profile only ever "conflicts" when the analyzer reached a
+// real suggestion (not review_needed) that disagrees with it — surfaced so
+// an Admin can double check, never auto-corrected.
+function detectConflict(existing: StoredBillingProfile | null, analysis: BillingAnalysisResult): boolean {
+  if (!existing || analysis.suggestedMethod === 'review_needed') return false;
+  if (existing.billingMethod !== analysis.suggestedMethod) return true;
+  if (analysis.suggestedMethod === 'flat_monthly') return existing.monthlyRateCents !== analysis.suggestedMonthlyRateCents;
+  return existing.dailyRateCents !== analysis.suggestedDailyRateCents;
+}
+
+interface BillingAnalysisRow {
+  customerId: string;
+  customerName: string;
+  hasExistingProfile: boolean;
+  existingProfile: ExistingProfileSummary | null;
+  suggestedMethod: BillingAnalysisResult['suggestedMethod'];
+  confidence: BillingAnalysisResult['confidence'];
+  suggestedMonthlyRateCents: number | null;
+  suggestedDailyRateCents: number | null;
+  suggestedBillingEffectiveDate: string | null;
+  invoicesAnalyzed: number;
+  eraInvoiceCount: number;
+  reasons: string[];
+  evidence: string[];
+  conflictsWithExisting: boolean;
+}
+
+async function analyzeBillingForCustomers(env: Env, realmId: string, customers: QboCustomer[]): Promise<BillingAnalysisRow[]> {
+  const [historyByCustomer, existingProfiles] = await Promise.all([getInvoiceHistoryByCustomer(env, realmId), getAllBillingProfiles(env)]);
+  const rows: BillingAnalysisRow[] = [];
+  for (const cu of customers) {
+    const customerId = cu.Id;
+    const customerName = cu.DisplayName || cu.FullyQualifiedName;
+    if (!customerId || !customerName) continue;
+    const existing = existingProfiles.get(customerId) ?? null;
+    const analysis = analyzeCustomerBilling(historyByCustomer.get(customerId) ?? []);
+    rows.push({
+      customerId,
+      customerName,
+      hasExistingProfile: Boolean(existing),
+      existingProfile: existing ? toExistingProfileSummary(existing) : null,
+      suggestedMethod: analysis.suggestedMethod,
+      confidence: analysis.confidence,
+      suggestedMonthlyRateCents: analysis.suggestedMonthlyRateCents,
+      suggestedDailyRateCents: analysis.suggestedDailyRateCents,
+      suggestedBillingEffectiveDate: analysis.suggestedBillingEffectiveDate,
+      invoicesAnalyzed: analysis.invoicesAnalyzed,
+      eraInvoiceCount: analysis.eraInvoiceCount,
+      reasons: analysis.reasons,
+      evidence: analysis.evidence,
+      conflictsWithExisting: detectConflict(existing, analysis)
+    });
+  }
+  return rows;
+}
+
+internalRoutes.post('/billing-analysis/run', requireServicePermission('finance.billingProfile.manage'), async c => {
+  const realmId = await requireConnectedRealm(c);
+  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  try {
+    const custData = await qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100');
+    const customers = (custData.QueryResponse?.Customer ?? []) as QboCustomer[];
+    const results = await analyzeBillingForCustomers(c.env, realmId, customers);
+    const summary = {
+      totalCustomers: results.length,
+      flatMonthly: results.filter(r => r.suggestedMethod === 'flat_monthly').length,
+      dailyRate: results.filter(r => r.suggestedMethod === 'daily_rate').length,
+      reviewNeeded: results.filter(r => r.suggestedMethod === 'review_needed').length,
+      alreadyConfigured: results.filter(r => r.hasExistingProfile).length
+    };
+    return c.json({ results, summary });
+  } catch (e) {
+    return c.json(handleQboError(e, 'billing-analysis/run'), 502);
+  }
+});
+
+internalRoutes.post('/billing-analysis/bulk-apply', requireServicePermission('finance.billingProfile.manage'), async c => {
+  const realmId = await requireConnectedRealm(c);
+  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const assertion = c.get('serviceAssertion')!;
+  try {
+    const body = (await c.req.json().catch(() => null)) as { customerIds?: unknown } | null;
+    if (!body || !Array.isArray(body.customerIds)) return c.json({ error: 'customerIds must be an array' }, 400);
+    const requestedIds = body.customerIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
+    if (requestedIds.length === 0 || requestedIds.length > 200) {
+      return c.json({ error: 'customerIds must contain 1-200 string customer ids' }, 400);
+    }
+
+    const custData = await qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100');
+    const customers = (custData.QueryResponse?.Customer ?? []) as QboCustomer[];
+    const requestedSet = new Set(requestedIds);
+    const relevantCustomers = customers.filter(cu => cu.Id && requestedSet.has(cu.Id));
+
+    // Re-runs the full analysis fresh for exactly the requested customers —
+    // never trusts a client-supplied confidence/method/rate, exactly like
+    // /invoices/create never trusts a client-supplied "already invoiced"
+    // flag. Only a suggestion this route itself just computed as High
+    // confidence, for a customer with no existing profile, is ever written.
+    const rows = await analyzeBillingForCustomers(c.env, realmId, relevantCustomers);
+    const rowById = new Map(rows.map(r => [r.customerId, r]));
+
+    const applied: { customerId: string; customerName: string; billingMethod: BillingMethod; monthlyRateCents: number | null; dailyRateCents: number | null; billingEffectiveDate: string | null }[] = [];
+    const skipped: { customerId: string; customerName: string; reason: string }[] = [];
+
+    for (const id of requestedIds) {
+      const row = rowById.get(id);
+      if (!row) {
+        skipped.push({ customerId: id, customerName: 'Unknown', reason: 'Customer not found or not active' });
+        continue;
+      }
+      if (row.hasExistingProfile) {
+        skipped.push({ customerId: id, customerName: row.customerName, reason: 'Already has a configured billing profile — not overwritten' });
+        continue;
+      }
+      if (row.confidence !== 'high' || row.suggestedMethod === 'review_needed') {
+        skipped.push({ customerId: id, customerName: row.customerName, reason: 'Suggestion is not High confidence' });
+        continue;
+      }
+
+      const input: BillingProfileInput = {
+        billingMethod: row.suggestedMethod,
+        monthlyRateCents: row.suggestedMonthlyRateCents,
+        dailyRateCents: row.suggestedDailyRateCents,
+        moveInDate: null, // never fabricated — billingEffectiveDate carries the evidence-derived date instead
+        moveOutDate: null,
+        billingEffectiveDate: row.suggestedBillingEffectiveDate
+      };
+      const after = await upsertBillingProfile(c.env, id, input, assertion.sub);
+      await recordAuditEvent(c.env, {
+        actor: null,
+        action: 'finance_billing_profile_updated',
+        target: id,
+        metadata: {
+          callerEmail: assertion.sub,
+          source: 'bulk_analysis',
+          before: null,
+          after: {
+            billingMethod: after.billingMethod,
+            monthlyRateCents: after.monthlyRateCents,
+            dailyRateCents: after.dailyRateCents,
+            moveInDate: after.moveInDate,
+            moveOutDate: after.moveOutDate,
+            billingEffectiveDate: after.billingEffectiveDate
+          }
+        }
+      });
+      applied.push({
+        customerId: id,
+        customerName: row.customerName,
+        billingMethod: after.billingMethod,
+        monthlyRateCents: after.monthlyRateCents,
+        dailyRateCents: after.dailyRateCents,
+        billingEffectiveDate: after.billingEffectiveDate
+      });
+    }
+
+    await recordAuditEvent(c.env, {
+      actor: null,
+      action: 'finance_billing_profile_bulk_applied',
+      metadata: { callerEmail: assertion.sub, requested: requestedIds.length, applied: applied.length, skipped: skipped.length }
+    });
+
+    return c.json({ applied, skipped });
+  } catch (e) {
+    return c.json(handleQboError(e, 'billing-analysis/bulk-apply'), 502);
+  }
 });
 
 // ---------------------------------------------------------------------------

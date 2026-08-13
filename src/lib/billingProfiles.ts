@@ -21,6 +21,7 @@ interface BillingProfileRow {
   daily_rate_cents: number | null;
   move_in_date: string | null;
   move_out_date: string | null;
+  billing_effective_date: string | null;
   updated_by: string | null;
   created_at: number;
   updated_at: number;
@@ -34,6 +35,7 @@ function toStoredProfile(row: BillingProfileRow): StoredBillingProfile {
     dailyRateCents: row.daily_rate_cents,
     moveInDate: row.move_in_date,
     moveOutDate: row.move_out_date,
+    billingEffectiveDate: row.billing_effective_date,
     updatedBy: row.updated_by,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -65,6 +67,7 @@ export interface BillingProfileInput {
   dailyRateCents: number | null;
   moveInDate: string | null;
   moveOutDate: string | null;
+  billingEffectiveDate: string | null;
 }
 
 // Upserts a customer's billing profile. Callers are responsible for
@@ -81,14 +84,15 @@ export async function upsertBillingProfile(
   const now = Date.now();
   await env.DB.prepare(
     `INSERT INTO billing_profiles
-       (qbo_customer_id, billing_method, monthly_rate_cents, daily_rate_cents, move_in_date, move_out_date, updated_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (qbo_customer_id, billing_method, monthly_rate_cents, daily_rate_cents, move_in_date, move_out_date, billing_effective_date, updated_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (qbo_customer_id) DO UPDATE SET
        billing_method = excluded.billing_method,
        monthly_rate_cents = excluded.monthly_rate_cents,
        daily_rate_cents = excluded.daily_rate_cents,
        move_in_date = excluded.move_in_date,
        move_out_date = excluded.move_out_date,
+       billing_effective_date = excluded.billing_effective_date,
        updated_by = excluded.updated_by,
        updated_at = excluded.updated_at`
   )
@@ -99,6 +103,7 @@ export async function upsertBillingProfile(
       input.dailyRateCents,
       input.moveInDate,
       input.moveOutDate,
+      input.billingEffectiveDate,
       updatedBy,
       now,
       now

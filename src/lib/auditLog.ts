@@ -32,6 +32,12 @@ export type AuditAction =
   // resident clinical/medical information (there is none in this table to
   // begin with).
   | 'finance_billing_profile_updated'
+  // Recorded once per "Apply High-Confidence Suggestions" run (see
+  // routes/internal.ts's /billing-analysis/bulk-apply), summarizing how
+  // many profiles were applied vs. skipped. Individual profile writes from
+  // that same run also separately fire finance_billing_profile_updated,
+  // exactly like a manual edit — this event only adds the batch summary.
+  | 'finance_billing_profile_bulk_applied'
   // Integration Health's "Send test email" action (Admin-only, explicit
   // confirmation required — see routes/internal.ts's /gmail/test-send).
   | 'gmail_test_send_succeeded'

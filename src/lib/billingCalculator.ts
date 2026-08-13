@@ -30,6 +30,15 @@ export interface BillingProfile {
   dailyRateCents: number | null;
   moveInDate: string | null;
   moveOutDate: string | null;
+  // "Known active since" — evidence-derived (see billingAnalyzer.ts), NOT
+  // necessarily the true historical move-in day. Lets an established
+  // daily-rate resident be billed a full upcoming month without anyone
+  // fabricating an exact move-in date. Only ever used as a fallback when
+  // moveInDate is absent, and only when it proves the resident was already
+  // active before the period being billed even starts — see
+  // calculateBillableDays() below. Never substitutes for moveInDate when a
+  // period would actually require partial-month proration.
+  billingEffectiveDate: string | null;
 }
 
 export interface DateRange {
@@ -39,7 +48,11 @@ export interface DateRange {
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-function parseDateOnlyParts(value: string): { y: number; m: number; d: number } | null {
+// Exported for billingAnalyzer.ts's calendar-day-count reasoning (e.g. "is
+// this Qty consistent with the number of days in the invoice's month") —
+// kept here rather than duplicated so there is exactly one date-only
+// parser in this codebase.
+export function parseDateOnlyParts(value: string): { y: number; m: number; d: number } | null {
   const match = DATE_ONLY_RE.exec(value);
   if (!match) return null;
   return { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
@@ -93,24 +106,45 @@ export type BillableRangeResult = BillableRangeOk | BillableRangeProblem;
  * guesses: a missing move-in date or an unparseable date-only string is
  * reported as a distinct failure reason rather than silently defaulting to
  * 0 or the full period.
+ *
+ * `billingEffectiveDate` is a fallback used only when `moveInDate` is
+ * absent: if it proves the resident was already active before `period`
+ * starts, the full period is billed without ever fabricating an exact
+ * move-in day. If it would instead land partway through `period` — i.e.
+ * this would be a genuinely partial month — this still resolves to
+ * `missing_move_in_date`, exactly as if no date had been provided at all.
  */
 export function calculateBillableDays(
   period: DateRange,
   moveInDate: string | null,
   moveOutDate: string | null,
+  billingEffectiveDate: string | null = null,
   excludedRanges: DateRange[] = []
 ): BillableRangeResult {
-  if (!moveInDate) return { ok: false, reason: 'missing_move_in_date' };
-  if (
-    !isValidDateOnly(period.start) ||
-    !isValidDateOnly(period.end) ||
-    !isValidDateOnly(moveInDate) ||
-    (moveOutDate !== null && !isValidDateOnly(moveOutDate))
-  ) {
+  if (!isValidDateOnly(period.start) || !isValidDateOnly(period.end)) {
+    return { ok: false, reason: 'invalid_dates' };
+  }
+  if (moveOutDate !== null && !isValidDateOnly(moveOutDate)) {
     return { ok: false, reason: 'invalid_dates' };
   }
 
-  const rangeStart = maxDateOnly(period.start, moveInDate);
+  let rangeStart: string;
+  if (moveInDate !== null) {
+    if (!isValidDateOnly(moveInDate)) return { ok: false, reason: 'invalid_dates' };
+    rangeStart = maxDateOnly(period.start, moveInDate);
+  } else if (billingEffectiveDate !== null) {
+    if (!isValidDateOnly(billingEffectiveDate)) return { ok: false, reason: 'invalid_dates' };
+    if (billingEffectiveDate > period.start) {
+      // Evidence only proves activity starting partway into (or after)
+      // this period — a genuine partial month, which requires the real
+      // move-in date, not this fallback.
+      return { ok: false, reason: 'missing_move_in_date' };
+    }
+    rangeStart = period.start;
+  } else {
+    return { ok: false, reason: 'missing_move_in_date' };
+  }
+
   const rangeEnd = moveOutDate ? minDateOnly(period.end, moveOutDate) : period.end;
   if (rangeStart > rangeEnd) return { ok: false, reason: 'no_overlap' };
 
@@ -204,7 +238,7 @@ export function calculateInvoiceLine(profile: BillingProfile | null, period: Dat
   if (!isPositiveFiniteInt(profile.dailyRateCents)) {
     return { status: 'needs_review', reason: 'Daily rate is missing or invalid' };
   }
-  const rangeResult = calculateBillableDays(period, profile.moveInDate, profile.moveOutDate);
+  const rangeResult = calculateBillableDays(period, profile.moveInDate, profile.moveOutDate, profile.billingEffectiveDate);
   if (!rangeResult.ok) {
     if (rangeResult.reason === 'missing_move_in_date') return { status: 'needs_review', reason: 'Move-in date is required for daily-rate billing' };
     if (rangeResult.reason === 'invalid_dates') return { status: 'needs_review', reason: 'Move-in/move-out dates are invalid' };

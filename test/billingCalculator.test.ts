@@ -15,6 +15,7 @@ function profile(overrides: Partial<BillingProfile>): BillingProfile {
     dailyRateCents: null,
     moveInDate: null,
     moveOutDate: null,
+    billingEffectiveDate: null,
     ...overrides
   };
 }
@@ -142,6 +143,58 @@ describe('calculateBillableDays', () => {
   });
 });
 
+describe('calculateBillableDays — billingEffectiveDate fallback (no fake move-in dates)', () => {
+  const AUGUST: DateRange = { start: '2026-08-01', end: '2026-08-31' };
+
+  it('bills a full upcoming month for an established resident with no real move-in date on file, using billingEffectiveDate as proof they were already active', () => {
+    // billingEffectiveDate is well before the period — this is exactly the
+    // "established resident, no historical move-in date" case the fallback
+    // exists for. Never fabricates a move-in date; the full period is
+    // billed because the evidence proves activity predates it.
+    const result = calculateBillableDays(AUGUST, null, null, '2025-01-01');
+    expect(result).toEqual({ ok: true, range: { start: '2026-08-01', end: '2026-08-31' }, billableDays: 31 });
+  });
+
+  it('bills a full month when billingEffectiveDate equals the period start exactly', () => {
+    const result = calculateBillableDays(AUGUST, null, null, '2026-08-01');
+    expect(result).toEqual({ ok: true, range: { start: '2026-08-01', end: '2026-08-31' }, billableDays: 31 });
+  });
+
+  it('still requires the real move-in date when billingEffectiveDate falls inside the period — never treats it as a proration source', () => {
+    // billingEffectiveDate here would imply a genuinely partial month, which
+    // this fallback explicitly refuses to fabricate — same failure as if no
+    // date had been provided at all.
+    const result = calculateBillableDays(AUGUST, null, null, '2026-08-15');
+    expect(result).toEqual({ ok: false, reason: 'missing_move_in_date' });
+  });
+
+  it('still requires the real move-in date when billingEffectiveDate is after the period entirely', () => {
+    const result = calculateBillableDays(AUGUST, null, null, '2026-09-01');
+    expect(result).toEqual({ ok: false, reason: 'missing_move_in_date' });
+  });
+
+  it('reports missing_move_in_date when neither moveInDate nor billingEffectiveDate is present', () => {
+    expect(calculateBillableDays(AUGUST, null, null, null)).toEqual({ ok: false, reason: 'missing_move_in_date' });
+  });
+
+  it('reports invalid_dates for a malformed billingEffectiveDate rather than silently ignoring it', () => {
+    expect(calculateBillableDays(AUGUST, null, null, '08/01/2026')).toEqual({ ok: false, reason: 'invalid_dates' });
+  });
+
+  it('prefers the real moveInDate over billingEffectiveDate whenever both are present — the fallback never overrides real data', () => {
+    // moveInDate says the resident actually moved in Aug 10 (a genuine
+    // partial month); an (incorrect/stale) billingEffectiveDate of an
+    // earlier date must never override that and bill the full month.
+    const result = calculateBillableDays(AUGUST, '2026-08-10', null, '2025-01-01');
+    expect(result).toEqual({ ok: true, range: { start: '2026-08-10', end: '2026-08-31' }, billableDays: 22 });
+  });
+
+  it('still honors a real moveOutDate on top of the billingEffectiveDate fallback', () => {
+    const result = calculateBillableDays(AUGUST, null, '2026-08-15', '2025-01-01');
+    expect(result).toEqual({ ok: true, range: { start: '2026-08-01', end: '2026-08-15' }, billableDays: 15 });
+  });
+});
+
 describe('calculateInvoiceLine — flat_monthly', () => {
   const AUGUST: DateRange = { start: '2026-08-01', end: '2026-08-31' };
 
@@ -192,6 +245,17 @@ describe('calculateInvoiceLine — daily_rate', () => {
     expect(outcome.calculation.amountCents).toBe(outcome.calculation.qty! * outcome.calculation.unitPriceCents!);
     expect(outcome.calculation.description).toContain('31 days');
     expect(outcome.calculation.description).toContain('$220.00/day');
+  });
+
+  it('bills a full month for an established resident using billingEffectiveDate when moveInDate is genuinely unknown', () => {
+    const outcome = calculateInvoiceLine(
+      profile({ billingMethod: 'daily_rate', dailyRateCents: 22000, moveInDate: null, billingEffectiveDate: '2024-01-01' }),
+      AUGUST
+    );
+    expect(outcome.status).toBe('ready');
+    if (outcome.status !== 'ready') return;
+    expect(outcome.calculation.qty).toBe(31);
+    expect(outcome.calculation.amountCents).toBe(31 * 22000);
   });
 
   it('produces an exact prorated ready line for a partial first month', () => {

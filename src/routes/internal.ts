@@ -297,8 +297,18 @@ internalRoutes.post('/gmail/crm-invite', requireServicePermission('finance.gmail
 
   try {
     const result = await sendEmail(c.env, recipientEmail, subject, html);
-    await recordAuditEvent(c.env, { actor: null, action: 'gmail_crm_invite_sent', metadata: { callerEmail: c.get('serviceAssertion')!.sub } });
-    return c.json({ success: true, messageId: result.id });
+    // Best-effort, same discipline as /gmail/test-send — never fails the
+    // send itself. Surfaces which mailbox this went out as (a non-secret
+    // Google account identifier), so any real invitation send doubles as
+    // a way to verify the authorized sender identity.
+    let authorizedEmail: string | null = null;
+    try {
+      authorizedEmail = (await getGmailProfile(c.env)).emailAddress;
+    } catch {
+      // Leave null — the send itself already succeeded.
+    }
+    await recordAuditEvent(c.env, { actor: null, action: 'gmail_crm_invite_sent', metadata: { callerEmail: c.get('serviceAssertion')!.sub, authorizedEmail } });
+    return c.json({ success: true, messageId: result.id, authorizedEmail });
   } catch (e) {
     const message = e instanceof Error ? e.message : '';
     const errorCategory = message.includes('access token') ? 'auth_failed' : 'send_failed';

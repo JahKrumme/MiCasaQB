@@ -399,6 +399,7 @@ describe('POST /internal/gmail/crm-invite', () => {
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com/gmail/v1/users/me/profile')) return new Response(JSON.stringify({ emailAddress: 'micasacarehomes@gmail.com' }), { status: 200 });
         if (url.includes('gmail.googleapis.com')) {
           capturedBody = init?.body ? String(init.body) : null;
           return new Response(JSON.stringify({ id: 'msg-invite-1', threadId: 't1' }), { status: 200 });
@@ -433,6 +434,31 @@ describe('POST /internal/gmail/crm-invite', () => {
     const entry = log.find((e) => e.action === 'gmail_crm_invite_sent');
     expect(entry).toBeTruthy();
     expect(JSON.stringify(entry)).not.toMatch(/newhire@example\.com|token=abc123/);
+  });
+
+  it('reports which Gmail account the invitation was actually sent as (authorizedEmail)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com/gmail/v1/users/me/profile')) return new Response(JSON.stringify({ emailAddress: 'micasacarehomeplus@gmail.com' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com')) return new Response(JSON.stringify({ id: 'msg-invite-2', threadId: 't1' }), { status: 200 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.crmInvite']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify(validBody) }),
+      env
+    );
+    const body = (await res.json()) as { success: boolean; authorizedEmail: string | null };
+    expect(body.success).toBe(true);
+    expect(body.authorizedEmail).toBe('micasacarehomeplus@gmail.com');
+
+    const log = await listAuditLog(env, 10);
+    const entry = log.find((e) => e.action === 'gmail_crm_invite_sent') as unknown as { metadata_json?: string } | undefined;
+    expect(entry?.metadata_json || JSON.stringify(entry)).toContain('micasacarehomeplus@gmail.com');
   });
 
   it('returns 502 send_failed when the Gmail API rejects the send, and records a failure audit event', async () => {

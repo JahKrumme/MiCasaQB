@@ -151,6 +151,28 @@ internalRoutes.get('/health/detailed', requireServicePermission('finance.connect
 // more than success/failure plus the safe fields the CRM's Integration
 // Health audit trail needs (never the access token, never the message
 // body it just sent).
+// Read-only identity check — verifies WHICH Gmail account
+// GMAIL_CLIENT_ID/SECRET/REFRESH_TOKEN actually authenticates as, via
+// users.getProfile only. Never calls SEND_URL, never sends an email,
+// regardless of outcome — same "diagnose without a real side effect"
+// discipline as verifyGmailAuth/diagnoseGmailSend in lib/gmail.ts, just
+// exposed as its own route so a caller can confirm the authorized sender
+// identity without needing to trigger (and receive) an actual message.
+internalRoutes.get('/gmail/identity', requireServicePermission('finance.gmail.test'), async c => {
+  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET || !c.env.GMAIL_REFRESH_TOKEN) {
+    return c.json({ configured: false, errorCategory: 'not_configured' }, 503);
+  }
+  try {
+    const profile = await getGmailProfile(c.env);
+    return c.json({ configured: true, emailAddress: profile.emailAddress });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : '';
+    const errorCategory = message.includes('access token') ? 'auth_failed' : 'profile_lookup_failed';
+    console.error('[GMAIL IDENTITY] lookup failed, category=', errorCategory);
+    return c.json({ configured: false, errorCategory }, 502);
+  }
+});
+
 internalRoutes.post('/gmail/test-send', requireServicePermission('finance.gmail.test'), async c => {
   const body = (await c.req.json().catch(() => ({}))) as { recipientEmail?: unknown };
   const recipientEmail = typeof body.recipientEmail === 'string' ? body.recipientEmail.trim() : '';

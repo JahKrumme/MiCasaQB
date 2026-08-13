@@ -39,6 +39,55 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('GET /internal/gmail/identity', () => {
+  it('is forbidden without finance.gmail.test', async () => {
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.connectionHealth.view']);
+    const res = await app.fetch(req('/gmail/identity', { headers: { 'X-Service-Assertion': t } }), env);
+    expect(res.status).toBe(403);
+  });
+
+  it('returns 503 not_configured without calling fetch when Gmail credentials are missing', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const env = createTestEnv({ GMAIL_CLIENT_ID: undefined, GMAIL_CLIENT_SECRET: undefined, GMAIL_REFRESH_TOKEN: undefined });
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(req('/gmail/identity', { headers: { 'X-Service-Assertion': t } }), env);
+    expect(res.status).toBe(503);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns the authorized account email address and never calls the send endpoint', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+      if (url.includes('gmail.googleapis.com/gmail/v1/users/me/profile')) return new Response(JSON.stringify({ emailAddress: 'elijahkrumme@gmail.com' }), { status: 200 });
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(req('/gmail/identity', { headers: { 'X-Service-Assertion': t } }), env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { configured: boolean; emailAddress: string };
+    expect(body.configured).toBe(true);
+    expect(body.emailAddress).toBe('elijahkrumme@gmail.com');
+    // Never a call to the messages/send endpoint — this route sends nothing.
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('messages/send'))).toBe(false);
+  });
+
+  it('returns 502 auth_failed when the token refresh itself fails, without ever attempting to send', async () => {
+    const fetchMock = vi.fn(async () => new Response('unauthorized', { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(req('/gmail/identity', { headers: { 'X-Service-Assertion': t } }), env);
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { configured: boolean; errorCategory: string };
+    expect(body.configured).toBe(false);
+    expect(body.errorCategory).toBe('auth_failed');
+  });
+});
+
 describe('POST /internal/gmail/test-send', () => {
   it('is forbidden without finance.gmail.test', async () => {
     const env = createTestEnv();

@@ -233,6 +233,69 @@ internalRoutes.post('/gmail/signing-link', requireServicePermission('finance.gma
   }
 });
 
+// Sends Mi Casa CRM's user-invitation email — distinct from this app's own
+// local admin-invite flow (lib/invitations.ts / routes/admin.ts), which is
+// for qb-assistant's own users. Same discipline as /gmail/test-send and
+// /gmail/signing-link above: the email subject/body is always built here
+// from a fixed, safe template, never from caller-supplied HTML/subject.
+// activationUrl necessarily carries the CRM's own raw invitation token (the
+// same way signingUrl carries a signing token above) — this route never
+// logs or echoes it back, and the template itself never discusses "tokens"
+// or any other implementation detail in its own text.
+const CRM_ROLE_LABELS: Record<string, string> = {
+  admin: 'Admin',
+  staff: 'Staff',
+  read_only: 'Read Only',
+  hiring: 'Hiring',
+  recruiter: 'Recruiter',
+  community_coordinator: 'Community Coordinator'
+};
+
+internalRoutes.post('/gmail/crm-invite', requireServicePermission('finance.gmail.crmInvite'), async c => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    recipientEmail?: unknown; name?: unknown; role?: unknown; activationUrl?: unknown; expiresAtLabel?: unknown;
+  };
+  const recipientEmail = typeof body.recipientEmail === 'string' ? body.recipientEmail.trim() : '';
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 200) : '';
+  const role = typeof body.role === 'string' ? body.role : '';
+  const roleLabel = CRM_ROLE_LABELS[role] || 'Staff';
+  const activationUrl = typeof body.activationUrl === 'string' ? body.activationUrl.trim() : '';
+  const expiresAtLabel = typeof body.expiresAtLabel === 'string' ? body.expiresAtLabel.trim().slice(0, 100) : 'in 48 hours';
+
+  if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+    return c.json({ success: false, errorCategory: 'invalid_recipient' }, 400);
+  }
+  if (!activationUrl || !activationUrl.startsWith('https://')) {
+    return c.json({ success: false, errorCategory: 'invalid_activation_url' }, 400);
+  }
+  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET || !c.env.GMAIL_REFRESH_TOKEN) {
+    return c.json({ success: false, errorCategory: 'not_configured' }, 503);
+  }
+
+  const subject = "You're invited to Mi Casa CRM";
+  const html = [
+    `<p>Hello${name ? ` ${name}` : ''},</p>`,
+    `<p>You've been invited to join Mi Casa CRM as <strong>${roleLabel}</strong>.</p>`,
+    `<p>As part of getting started, you'll be included in Mi Casa's initial CRM onboarding program, which helps our team make sure the system is working well for everyone using it.</p>`,
+    `<p><a href="${activationUrl}">Activate your account</a></p>`,
+    `<p>This invitation expires ${expiresAtLabel} and can only be used once.</p>`,
+    `<p>After you activate, sign in with the same Google account this invitation was sent to, and you'll be ready to go.</p>`,
+    `<p>If you were not expecting this invitation, you can safely ignore this email.</p>`
+  ].join('\n');
+
+  try {
+    const result = await sendEmail(c.env, recipientEmail, subject, html);
+    await recordAuditEvent(c.env, { actor: null, action: 'gmail_crm_invite_sent', metadata: { callerEmail: c.get('serviceAssertion')!.sub } });
+    return c.json({ success: true, messageId: result.id });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : '';
+    const errorCategory = message.includes('access token') ? 'auth_failed' : 'send_failed';
+    console.error('[GMAIL CRM INVITE] failed, category=', errorCategory);
+    await recordAuditEvent(c.env, { actor: null, action: 'gmail_crm_invite_failed', metadata: { callerEmail: c.get('serviceAssertion')!.sub, errorCategory } });
+    return c.json({ success: false, errorCategory }, 502);
+  }
+});
+
 internalRoutes.get('/follow-up-summary', requireServicePermission('finance.followUps.view'), async c => {
   const realmId = await requireConnectedRealm(c);
   if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);

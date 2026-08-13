@@ -291,3 +291,120 @@ describe('POST /internal/gmail/signing-link', () => {
     expect((entry as unknown as { metadata_json?: string })?.metadata_json || JSON.stringify(entry)).toContain('"reminder":true');
   });
 });
+
+describe('POST /internal/gmail/crm-invite', () => {
+  const validBody = { recipientEmail: 'newhire@example.com', name: 'Jordan New', role: 'staff', activationUrl: 'https://mi-casa-crm.elijahkrumme.workers.dev/accept-invite.html?token=abc123', expiresAtLabel: 'August 15, 2026 at 5:00 PM CDT' };
+
+  it('is forbidden without finance.gmail.crmInvite', async () => {
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify(validBody) }),
+      env
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it('rejects an invalid recipient email without ever calling Gmail', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.crmInvite']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...validBody, recipientEmail: 'not-an-email' }) }),
+      env
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { errorCategory: string };
+    expect(body.errorCategory).toBe('invalid_recipient');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects an activation URL that is not https', async () => {
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.crmInvite']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...validBody, activationUrl: 'http://insecure.example/accept' }) }),
+      env
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { errorCategory: string };
+    expect(body.errorCategory).toBe('invalid_activation_url');
+  });
+
+  it('returns 503 not_configured without calling fetch when Gmail credentials are missing', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const env = createTestEnv({ GMAIL_CLIENT_ID: undefined, GMAIL_CLIENT_SECRET: undefined, GMAIL_REFRESH_TOKEN: undefined });
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.crmInvite']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify(validBody) }),
+      env
+    );
+    expect(res.status).toBe(503);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sends the invitation email, includes the activation link and role, and records a safe audit event (no token in the log)', async () => {
+    let capturedBody: string | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com')) {
+          capturedBody = init?.body ? String(init.body) : null;
+          return new Response(JSON.stringify({ id: 'msg-invite-1', threadId: 't1' }), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.crmInvite']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify(validBody) }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { success: boolean; messageId: string };
+    expect(body.success).toBe(true);
+    expect(body.messageId).toBe('msg-invite-1');
+
+    const raw = JSON.parse(capturedBody!) as { raw: string };
+    const decoded = atob(raw.raw.replace(/-/g, '+').replace(/_/g, '/'));
+    expect(decoded).toContain(validBody.activationUrl);
+    expect(decoded).toContain('Staff');
+    expect(decoded).toContain('Mi Casa');
+    // The activation URL itself legitimately carries the raw invitation
+    // token as a query param (same as signingUrl above) — what matters is
+    // that the email's own PROSE never explains/names it as a concept,
+    // i.e. never says "token" outside of that URL.
+    const withoutUrl = decoded.replace(validBody.activationUrl, '');
+    expect(withoutUrl.toLowerCase()).not.toContain('token');
+
+    const log = await listAuditLog(env, 10);
+    const entry = log.find((e) => e.action === 'gmail_crm_invite_sent');
+    expect(entry).toBeTruthy();
+    expect(JSON.stringify(entry)).not.toMatch(/newhire@example\.com|token=abc123/);
+  });
+
+  it('returns 502 send_failed when the Gmail API rejects the send, and records a failure audit event', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        return new Response(JSON.stringify({ error: 'quota exceeded' }), { status: 429 });
+      })
+    );
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.crmInvite']);
+    const res = await app.fetch(
+      req('/gmail/crm-invite', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify(validBody) }),
+      env
+    );
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { errorCategory: string };
+    expect(body.errorCategory).toBe('send_failed');
+    const log = await listAuditLog(env, 10);
+    expect(log.some((e) => e.action === 'gmail_crm_invite_failed')).toBe(true);
+  });
+});

@@ -44,6 +44,12 @@ export type AuditAction =
   | 'gmail_test_send_failed'
   | 'gmail_signing_link_sent'
   | 'gmail_signing_link_failed'
+  // Mi Casa CRM's own user-invitation email (distinct from this app's
+  // own user_invited/invitation_resent/invitation_revoked actions above,
+  // which are for qb-assistant's own admin users) — see routes/internal.ts's
+  // /gmail/crm-invite.
+  | 'gmail_crm_invite_sent'
+  | 'gmail_crm_invite_failed'
   // Recorded from the Daily Overdue Check scheduled job (see
   // src/routes/cron.ts, .github/workflows/daily-check.yml) — every real
   // (non-dry-run) invocation records exactly one of these two outcomes so a

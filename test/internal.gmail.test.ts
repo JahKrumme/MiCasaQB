@@ -112,6 +112,54 @@ describe('POST /internal/gmail/test-send', () => {
     expect(JSON.stringify(entry)).not.toMatch(/fake-access-token|This is a test message/);
   });
 
+  it('reports which Gmail account is actually authorized (authorizedEmail), and records it on the audit event', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com/gmail/v1/users/me/profile')) return new Response(JSON.stringify({ emailAddress: 'micasacarehomeplus@gmail.com' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com')) return new Response(JSON.stringify({ id: 'msg-id-1', threadId: 'thread-1' }), { status: 200 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(
+      req('/gmail/test-send', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ recipientEmail: 'admin@micasacarehomes.example' }) }),
+      env
+    );
+    const body = (await res.json()) as { success: boolean; authorizedEmail: string | null };
+    expect(body.success).toBe(true);
+    expect(body.authorizedEmail).toBe('micasacarehomeplus@gmail.com');
+
+    const log = await listAuditLog(env, 10);
+    const entry = log.find((e) => e.action === 'gmail_test_send_succeeded') as unknown as { metadata_json?: string } | undefined;
+    expect(entry?.metadata_json || JSON.stringify(entry)).toContain('micasacarehomeplus@gmail.com');
+  });
+
+  it('still reports a successful send even if the profile identity lookup itself fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com/gmail/v1/users/me/profile')) return new Response('server error', { status: 500 });
+        if (url.includes('gmail.googleapis.com')) return new Response(JSON.stringify({ id: 'msg-id-2', threadId: 'thread-1' }), { status: 200 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(
+      req('/gmail/test-send', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ recipientEmail: 'admin@micasacarehomes.example' }) }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { success: boolean; messageId: string; authorizedEmail: string | null };
+    expect(body.success).toBe(true);
+    expect(body.messageId).toBe('msg-id-2');
+    expect(body.authorizedEmail).toBeNull();
+  });
+
   it('returns 502 with errorCategory "send_failed" when the Gmail API rejects the send, and records a failure audit event', async () => {
     vi.stubGlobal(
       'fetch',

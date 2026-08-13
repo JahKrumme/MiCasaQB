@@ -73,6 +73,28 @@ async function getAccessToken(env: Env): Promise<string> {
   return json.access_token;
 }
 
+// Identifies WHICH Gmail account the configured refresh token actually
+// belongs to, via the Gmail API's own users.getProfile — never the token
+// exchange response itself, never a secret. emailAddress is Google's own
+// account identifier for the mailbox (not sensitive — it's the address
+// mail from this integration is already visibly sent from); safe to log
+// and safe to return to a caller that's already proven it holds a valid
+// admin/service credential. Used to verify the authorized sender identity
+// matches the intended mailbox before trusting a hardcoded From header.
+export async function getGmailProfile(env: Env): Promise<{ emailAddress: string }> {
+  const accessToken = await getAccessToken(env);
+  const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  });
+  if (!response.ok) {
+    console.error('[GMAIL PROFILE] users.getProfile failed, status=', response.status);
+    throw new Error('Failed to fetch Gmail profile');
+  }
+  const json = (await response.json()) as { emailAddress?: string };
+  if (!json.emailAddress) throw new Error('Gmail profile response had no emailAddress');
+  return { emailAddress: json.emailAddress };
+}
+
 // Verifies the Gmail OAuth credentials actually work by performing a real
 // token refresh against Google — and nothing else. A refresh-token exchange
 // never sends an email, so this is safe to call from a scheduled job's own

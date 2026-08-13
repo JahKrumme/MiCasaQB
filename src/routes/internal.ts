@@ -18,7 +18,7 @@ import { createOAuthState } from '../lib/oauthState';
 import { recordAuditEvent, getLatestAuditEvent, type AuditAction } from '../lib/auditLog';
 import { sha256Hex, randomToken } from '../lib/crypto';
 import { groqChatCompletion, GroqError, type ChatMessage } from '../lib/groq';
-import { sendEmail } from '../lib/gmail';
+import { sendEmail, getGmailProfile } from '../lib/gmail';
 import { dollarsToCents, centsToDollars, sumCents } from '../lib/money';
 import { getActiveCustomerNames, getResidentRates } from './qboApi';
 import { validateRecipients } from '../lib/reports';
@@ -167,8 +167,20 @@ internalRoutes.post('/gmail/test-send', requireServicePermission('finance.gmail.
       'Mi Casa CRM email test',
       '<p>This is a test message from Mi Casa CRM Integration Health. No action is required.</p>'
     );
-    await recordAuditEvent(c.env, { actor: null, action: 'gmail_test_send_succeeded', metadata: { callerEmail: c.get('serviceAssertion')!.sub } });
-    return c.json({ success: true, messageId: result.id });
+    // Best-effort — never fails the test-send itself if the profile call
+    // has a transient issue. authorizedEmail is Google's own non-secret
+    // account identifier for whichever mailbox GMAIL_REFRESH_TOKEN is
+    // actually authorized for, surfaced here so a test-send doubles as a
+    // "which account are we really sending as" check without a second
+    // diagnostic endpoint.
+    let authorizedEmail: string | null = null;
+    try {
+      authorizedEmail = (await getGmailProfile(c.env)).emailAddress;
+    } catch {
+      // Leave null — the send itself already succeeded and is what matters here.
+    }
+    await recordAuditEvent(c.env, { actor: null, action: 'gmail_test_send_succeeded', metadata: { callerEmail: c.get('serviceAssertion')!.sub, authorizedEmail } });
+    return c.json({ success: true, messageId: result.id, authorizedEmail });
   } catch (e) {
     // Never the raw exception message (could echo response bodies) — a
     // safe, small category only. getAccessToken() throws a distinct

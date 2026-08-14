@@ -4,6 +4,7 @@ import { securityHeaders } from './middleware/security';
 import { authRoutes } from './routes/auth';
 import { qboRoutes } from './routes/qbo';
 import { qboApiRoutes } from './routes/qboApi';
+import { gmailOAuthRoutes } from './routes/gmailOAuthCallback';
 import { chatRoutes } from './routes/chat';
 import { adminRoutes } from './routes/admin';
 import { invitationRoutes } from './routes/invitations';
@@ -34,6 +35,10 @@ app.get('/api/version', c => {
 app.route('/api/auth', authRoutes);
 app.route('/api/qbo', qboRoutes);
 app.route('/api/qbo', qboApiRoutes);
+// Public — Google redirects the browser here directly (see
+// src/routes/gmailOAuthCallback.ts's own comment for why this can't live
+// under /internal).
+app.route('/api/gmail', gmailOAuthRoutes);
 app.route('/api/chat', chatRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api/invitations', invitationRoutes);

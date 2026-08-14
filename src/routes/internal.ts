@@ -18,7 +18,10 @@ import { createOAuthState } from '../lib/oauthState';
 import { recordAuditEvent, getLatestAuditEvent, type AuditAction } from '../lib/auditLog';
 import { sha256Hex, randomToken } from '../lib/crypto';
 import { groqChatCompletion, GroqError, type ChatMessage } from '../lib/groq';
-import { sendEmail, getGmailProfile } from '../lib/gmail';
+import { sendEmail, getGmailProfile, isGmailSendConfigured } from '../lib/gmail';
+import { buildGmailAuthorizeUrl, revokeGmailToken } from '../lib/gmailOAuth';
+import { GmailTokenRepository } from '../lib/gmailTokenRepository';
+import { gmailCallbackUrl } from './gmailOAuthCallback';
 import { dollarsToCents, centsToDollars, sumCents } from '../lib/money';
 import { getActiveCustomerNames, getResidentRates } from './qboApi';
 import { validateRecipients } from '../lib/reports';
@@ -103,7 +106,13 @@ internalRoutes.get('/health/detailed', requireServicePermission('finance.connect
   // future expiry timestamp means a refresh genuinely happened recently —
   // never a token/refresh-token value itself, only the expiry instant.
   const connection = realmId ? await new TokenRepository(c.env).getConnection(realmId) : null;
-  const gmailConfigured = Boolean(c.env.GMAIL_CLIENT_ID && c.env.GMAIL_CLIENT_SECRET && c.env.GMAIL_REFRESH_TOKEN);
+  const gmailSenderEmail = await new GmailTokenRepository(c.env).getActiveSenderEmail();
+  const gmailConnected = gmailSenderEmail !== null;
+  // gmailConfigured stays true under the legacy static-secret path too
+  // (Boolean(...REFRESH_TOKEN)) so the 4 scheduled jobs below don't regress
+  // to "not configured" during the migration window before an Admin has
+  // clicked Connect Gmail Sender — see isGmailSendConfigured() in gmail.ts.
+  const gmailConfigured = Boolean(c.env.GMAIL_CLIENT_ID && c.env.GMAIL_CLIENT_SECRET) && (gmailConnected || Boolean(c.env.GMAIL_REFRESH_TOKEN));
   const [lastOverdueCheckRun, last30DayAlertRun, lastMonthlyInvoicesRun, lastKanCareReminderRun, { hasRecipients }] = await Promise.all([
     lastScheduledRunSummary(c.env, 'scheduled_overdue_check_succeeded', 'scheduled_overdue_check_failed'),
     lastScheduledRunSummary(c.env, 'scheduled_30_day_alert_succeeded', 'scheduled_30_day_alert_failed'),
@@ -129,6 +138,8 @@ internalRoutes.get('/health/detailed', requireServicePermission('finance.connect
     reconnectionRequired: !realmId,
     intuitConfigured: Boolean(c.env.INTUIT_CLIENT_ID && c.env.INTUIT_CLIENT_SECRET),
     gmailConfigured,
+    gmailConnected,
+    gmailSenderEmail,
     groqConfigured: Boolean(c.env.GROQ_API_KEY),
     accessTokenExpiresAt: connection?.bundle.access_token_expires_at ?? null,
     lastOverdueCheckRun,
@@ -159,7 +170,7 @@ internalRoutes.get('/health/detailed', requireServicePermission('finance.connect
 // exposed as its own route so a caller can confirm the authorized sender
 // identity without needing to trigger (and receive) an actual message.
 internalRoutes.get('/gmail/identity', requireServicePermission('finance.gmail.test'), async c => {
-  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET || !c.env.GMAIL_REFRESH_TOKEN) {
+  if (!(await isGmailSendConfigured(c.env))) {
     return c.json({ configured: false, errorCategory: 'not_configured' }, 503);
   }
   try {
@@ -179,7 +190,7 @@ internalRoutes.post('/gmail/test-send', requireServicePermission('finance.gmail.
   if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
     return c.json({ success: false, errorCategory: 'invalid_recipient' }, 400);
   }
-  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET || !c.env.GMAIL_REFRESH_TOKEN) {
+  if (!(await isGmailSendConfigured(c.env))) {
     return c.json({ success: false, errorCategory: 'not_configured' }, 503);
   }
   try {
@@ -241,7 +252,7 @@ internalRoutes.post('/gmail/signing-link', requireServicePermission('finance.gma
   if (!signingUrl || !signingUrl.startsWith('https://')) {
     return c.json({ success: false, errorCategory: 'invalid_signing_url' }, 400);
   }
-  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET || !c.env.GMAIL_REFRESH_TOKEN) {
+  if (!(await isGmailSendConfigured(c.env))) {
     return c.json({ success: false, errorCategory: 'not_configured' }, 503);
   }
 
@@ -302,7 +313,7 @@ internalRoutes.post('/gmail/crm-invite', requireServicePermission('finance.gmail
   if (!activationUrl || !activationUrl.startsWith('https://')) {
     return c.json({ success: false, errorCategory: 'invalid_activation_url' }, 400);
   }
-  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET || !c.env.GMAIL_REFRESH_TOKEN) {
+  if (!(await isGmailSendConfigured(c.env))) {
     return c.json({ success: false, errorCategory: 'not_configured' }, 503);
   }
 
@@ -1301,6 +1312,37 @@ internalRoutes.post('/oauth/disconnect', requireServicePermission('finance.oauth
 
   await disconnectRealm(c.env, realmId);
   await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: realmId, metadata: { callerEmail: assertion.sub } });
+  return c.json({ success: true });
+});
+
+// ---------------------------------------------------------------------------
+// Gmail OAuth — "Connect Gmail Sender". Mints the state that
+// src/routes/gmailOAuthCallback.ts's public /api/gmail/oauth/callback
+// recognizes (same 'svc:' prefix convention as the QBO branch above); the
+// callback itself does the code exchange and token storage since it's the
+// route Google's redirect actually reaches.
+// ---------------------------------------------------------------------------
+
+internalRoutes.post('/gmail/oauth/authorize-url', requireServicePermission('finance.gmail.oauth.connect'), async c => {
+  if (!c.env.GMAIL_CLIENT_ID || !c.env.GMAIL_CLIENT_SECRET) {
+    return c.json({ status: 'not_configured' });
+  }
+  const assertion = c.get('serviceAssertion')!;
+  const state = await createOAuthState(c.env, `svc:${assertion.sub}`);
+  const url = buildGmailAuthorizeUrl(c.env, gmailCallbackUrl(getBaseUrl(c)), state);
+  return c.json({ status: 'ok', url });
+});
+
+internalRoutes.post('/gmail/oauth/disconnect', requireServicePermission('finance.gmail.oauth.disconnect'), async c => {
+  const assertion = c.get('serviceAssertion')!;
+  const repo = new GmailTokenRepository(c.env);
+  const senderEmail = await repo.getActiveSenderEmail();
+  if (!senderEmail) return c.json({ success: true, message: 'Already disconnected.' });
+
+  const connection = await repo.getConnection(senderEmail).catch(() => null);
+  if (connection) await revokeGmailToken(connection.bundle.refresh_token);
+  await repo.deleteConnection(senderEmail);
+  await recordAuditEvent(c.env, { actor: null, action: 'gmail_sender_disconnected', target: senderEmail, metadata: { callerEmail: assertion.sub, senderEmail } });
   return c.json({ success: true });
 });
 

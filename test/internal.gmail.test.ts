@@ -531,3 +531,125 @@ describe('POST /internal/gmail/crm-invite', () => {
     expect(log.some((e) => e.action === 'gmail_crm_invite_failed')).toBe(true);
   });
 });
+
+// getAccessToken() (src/lib/gmail.ts) now prefers a connected mailbox
+// (gmail_connections, via the "Connect Gmail Sender" OAuth flow) over the
+// legacy GMAIL_REFRESH_TOKEN static secret. These tests exercise that
+// choke point through the public /gmail/test-send route so every existing
+// call site's behavior is covered by the same assertion.
+describe('getAccessToken() connected-mailbox precedence (via /gmail/test-send)', () => {
+  async function seedConnection(env: ReturnType<typeof createTestEnv>, refreshToken: string) {
+    const { GmailTokenRepository } = await import('../src/lib/gmailTokenRepository');
+    await new GmailTokenRepository(env).upsertConnection('connected@example.com', {
+      refresh_token: refreshToken,
+      token_type: 'Bearer',
+      scope: 'https://www.googleapis.com/auth/gmail.send'
+    });
+  }
+
+  it('uses the connected mailbox refresh token, not GMAIL_REFRESH_TOKEN, once a connection exists', async () => {
+    const env = createTestEnv(); // GMAIL_REFRESH_TOKEN is set by default in createTestEnv
+    await seedConnection(env, 'connected-refresh-token-value');
+
+    const usedRefreshTokens: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.includes('oauth2.googleapis.com/token')) {
+          const body = new URLSearchParams(init.body as string);
+          usedRefreshTokens.push(body.get('refresh_token')!);
+          return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        }
+        if (url.includes('gmail.googleapis.com')) return new Response(JSON.stringify({ id: 'msg-1' }), { status: 200 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(
+      req('/gmail/test-send', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ recipientEmail: 'a@example.com' }) }),
+      env
+    );
+    expect(res.status).toBe(200);
+    // The route also does a best-effort getGmailProfile() call for
+    // authorizedEmail after the send, so the token endpoint is hit twice —
+    // both must use the connected mailbox's refresh token, never the legacy one.
+    expect(usedRefreshTokens.length).toBeGreaterThan(0);
+    expect(usedRefreshTokens.every(t => t === 'connected-refresh-token-value')).toBe(true);
+    expect(usedRefreshTokens).not.toContain(env.GMAIL_REFRESH_TOKEN);
+  });
+
+  it('falls back to GMAIL_REFRESH_TOKEN when no mailbox has been connected', async () => {
+    const env = createTestEnv({ GMAIL_REFRESH_TOKEN: 'legacy-refresh-token-value' });
+
+    const usedRefreshTokens: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.includes('oauth2.googleapis.com/token')) {
+          const body = new URLSearchParams(init.body as string);
+          usedRefreshTokens.push(body.get('refresh_token')!);
+          return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        }
+        if (url.includes('gmail.googleapis.com')) return new Response(JSON.stringify({ id: 'msg-1' }), { status: 200 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(
+      req('/gmail/test-send', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ recipientEmail: 'a@example.com' }) }),
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(usedRefreshTokens.length).toBeGreaterThan(0);
+    expect(usedRefreshTokens.every(t => t === 'legacy-refresh-token-value')).toBe(true);
+  });
+
+  it('does not fall back to the legacy secret once a connection exists — a real refresh failure on the connected mailbox is reported as-is', async () => {
+    const env = createTestEnv(); // legacy GMAIL_REFRESH_TOKEN present but must be ignored
+    await seedConnection(env, 'now-invalid-connected-refresh-token');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const res = await app.fetch(
+      req('/gmail/test-send', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({ recipientEmail: 'a@example.com' }) }),
+      env
+    );
+    const body = (await res.json()) as { success: boolean; errorCategory: string };
+    expect(body.success).toBe(false);
+    expect(body.errorCategory).toBe('auth_failed');
+  });
+
+  it('/gmail/identity and /health/detailed report a connected mailbox even when GMAIL_REFRESH_TOKEN is unset', async () => {
+    const env = createTestEnv({ GMAIL_REFRESH_TOKEN: undefined });
+    await seedConnection(env, 'connected-refresh-token-value');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('oauth2.googleapis.com/token')) return new Response(JSON.stringify({ access_token: 'fake-access-token' }), { status: 200 });
+        if (url.includes('gmail.googleapis.com/gmail/v1/users/me/profile')) return new Response(JSON.stringify({ emailAddress: 'connected@example.com' }), { status: 200 });
+        throw new Error(`Unexpected fetch to ${url}`);
+      })
+    );
+
+    const identityToken = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.gmail.test']);
+    const identityRes = await app.fetch(req('/gmail/identity', { headers: { 'X-Service-Assertion': identityToken } }), env);
+    expect(identityRes.status).toBe(200);
+    expect((await identityRes.json()) as { configured: boolean }).toMatchObject({ configured: true, emailAddress: 'connected@example.com' });
+
+    const healthToken = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.connectionHealth.view']);
+    const healthRes = await app.fetch(req('/health/detailed', { headers: { 'X-Service-Assertion': healthToken } }), env);
+    const healthBody = (await healthRes.json()) as { gmailConnected: boolean; gmailSenderEmail: string | null; gmailConfigured: boolean };
+    expect(healthBody.gmailConnected).toBe(true);
+    expect(healthBody.gmailSenderEmail).toBe('connected@example.com');
+    expect(healthBody.gmailConfigured).toBe(true);
+  });
+});

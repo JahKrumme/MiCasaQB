@@ -1,4 +1,6 @@
 import type { Env } from '../env';
+import { GmailTokenRepository } from './gmailTokenRepository';
+import { GmailOAuthError, refreshGmailAccessToken } from './gmailOAuth';
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SEND_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
@@ -45,7 +47,53 @@ function categorizeGoogleError(status: number, errorCode: string | null): GmailA
   return 'unknown_auth_error';
 }
 
+// Tries the connected mailbox stored via the "Connect Gmail Sender" OAuth
+// flow (gmailOAuthCallback.ts) first — the preferred, authoritative source
+// once an Admin has connected once. Returns null (never throws) only when
+// there is no connection at all, so getAccessToken() can fall through to
+// the legacy static-secret path below; once a connection exists, any
+// refresh failure is real and must not be masked by a stale env secret.
+async function refreshFromConnectedSender(env: Env): Promise<string | null> {
+  const repo = new GmailTokenRepository(env);
+  const senderEmail = await repo.getActiveSenderEmail();
+  if (!senderEmail) return null;
+  const connection = await repo.getConnection(senderEmail);
+  if (!connection) return null;
+
+  if (!env.GMAIL_CLIENT_ID || !env.GMAIL_CLIENT_SECRET) {
+    throw new GmailAuthError('not_configured', null, 'Gmail is not configured');
+  }
+  try {
+    const tokenResponse = await refreshGmailAccessToken(env, connection.bundle.refresh_token);
+    return tokenResponse.access_token;
+  } catch (e) {
+    if (e instanceof GmailOAuthError) {
+      const category = categorizeGoogleError(e.status ?? 0, e.errorCode ?? null);
+      console.error('[GMAIL AUTH FAIL] token refresh (connected sender) failed, status=', e.status, 'code=', e.errorCode ?? 'unknown');
+      throw new GmailAuthError(category, e.status ?? null, 'Failed to obtain Gmail access token');
+    }
+    throw e;
+  }
+}
+
+// "Configured" now means either a connected mailbox (preferred) or the
+// legacy static secret — used by every route guard that used to check only
+// GMAIL_CLIENT_ID/SECRET/REFRESH_TOKEN, so a freshly connected mailbox isn't
+// reported as not_configured just because the old env secret was never set.
+export async function isGmailSendConfigured(env: Env): Promise<boolean> {
+  if (!env.GMAIL_CLIENT_ID || !env.GMAIL_CLIENT_SECRET) return false;
+  if (env.GMAIL_REFRESH_TOKEN) return true;
+  const senderEmail = await new GmailTokenRepository(env).getActiveSenderEmail();
+  return senderEmail !== null;
+}
+
 async function getAccessToken(env: Env): Promise<string> {
+  const connectedToken = await refreshFromConnectedSender(env);
+  if (connectedToken) return connectedToken;
+
+  // Legacy static-secret fallback — only reached when no mailbox has been
+  // connected via the OAuth flow yet. Unchanged from before that flow
+  // existed; kept only for a graceful migration window.
   if (!env.GMAIL_CLIENT_ID || !env.GMAIL_CLIENT_SECRET || !env.GMAIL_REFRESH_TOKEN) {
     throw new GmailAuthError('not_configured', null, 'Gmail is not configured');
   }
@@ -81,8 +129,11 @@ async function getAccessToken(env: Env): Promise<string> {
 // and safe to return to a caller that's already proven it holds a valid
 // admin/service credential. Used to verify the authorized sender identity
 // matches the intended mailbox before trusting a hardcoded From header.
-export async function getGmailProfile(env: Env): Promise<{ emailAddress: string }> {
-  const accessToken = await getAccessToken(env);
+// Extracted so the OAuth callback (gmailOAuthCallback.ts) can verify the
+// sender identity using the access token from a fresh code exchange
+// directly — before anything is persisted to gmail_connections, rather than
+// writing a not-yet-verified connection first just to read it back.
+export async function fetchGmailProfileWithAccessToken(accessToken: string): Promise<{ emailAddress: string }> {
   const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
     headers: { Authorization: `Bearer ${accessToken}` }
   });
@@ -95,6 +146,11 @@ export async function getGmailProfile(env: Env): Promise<{ emailAddress: string 
   return { emailAddress: json.emailAddress };
 }
 
+export async function getGmailProfile(env: Env): Promise<{ emailAddress: string }> {
+  const accessToken = await getAccessToken(env);
+  return fetchGmailProfileWithAccessToken(accessToken);
+}
+
 // Verifies the Gmail OAuth credentials actually work by performing a real
 // token refresh against Google — and nothing else. A refresh-token exchange
 // never sends an email, so this is safe to call from a scheduled job's own
@@ -105,7 +161,7 @@ export async function getGmailProfile(env: Env): Promise<{ emailAddress: string 
 // contract are unaffected; use diagnoseGmailSend() below for the richer
 // category.
 export async function verifyGmailAuth(env: Env): Promise<{ ok: true } | { ok: false; errorCategory: 'not_configured' | 'auth_failed' }> {
-  if (!env.GMAIL_CLIENT_ID || !env.GMAIL_CLIENT_SECRET || !env.GMAIL_REFRESH_TOKEN) {
+  if (!(await isGmailSendConfigured(env))) {
     return { ok: false, errorCategory: 'not_configured' };
   }
   try {

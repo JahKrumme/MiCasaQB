@@ -13,6 +13,15 @@ export type AuditAction =
   | 'qbo_connected'
   | 'qbo_reconnected'
   | 'qbo_disconnected'
+  // "Connect Gmail Sender" OAuth flow (src/routes/gmailOAuthCallback.ts,
+  // src/routes/internal.ts's /gmail/oauth/disconnect) — replaces the old
+  // manual GMAIL_REFRESH_TOKEN/OAuth-Playground process. Same actor:null +
+  // metadata.callerEmail convention as qbo_connected above (CRM-initiated,
+  // no QuickBooks Companion user id). metadata may include senderEmail
+  // (the connected Gmail address) — never a token.
+  | 'gmail_sender_connected'
+  | 'gmail_sender_reconnected'
+  | 'gmail_sender_disconnected'
   // Recorded from the internal Finance routes (src/routes/internal.ts),
   // called by MiCasaCRM (formerly the Hub) — the acting user's email is not
   // a QuickBooks Companion user id, so these use actor: null and put the

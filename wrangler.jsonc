@@ -36,6 +36,15 @@
 		// instead of this app's own index.html. Currently points at the
 		// walking-skeleton Worker (no Finance UI there yet); update once the
 		// CRM's Finance module is actually ported and deployed.
-		"CRM_BASE_URL": "https://mi-casa-crm.elijahkrumme.workers.dev"
+		"CRM_BASE_URL": "https://mi-casa-crm.elijahkrumme.workers.dev",
+		// Non-secret: which Groq model the Finance Assistant calls (see
+		// src/lib/groq.ts's getGroqModel()). GROQ_API_KEY stays a secret
+		// (`wrangler secret put`) — this is just a model id string, safe to
+		// keep here in plain sight. Change this single value to move models;
+		// nothing else in the app hardcodes one. Must never be set to
+		// llama-3.3-70b-versatile (retired by Groq 2026-08-16) or any other
+		// model on Groq's deprecation list (console.groq.com/docs/deprecations)
+		// — Integration Health's Groq card flags "Action required" if it is.
+		"GROQ_MODEL": "openai/gpt-oss-120b"
 	}
 }

@@ -17,7 +17,7 @@ import { buildAuthorizeUrl } from '../lib/intuitOAuth';
 import { createOAuthState } from '../lib/oauthState';
 import { recordAuditEvent, getLatestAuditEvent, type AuditAction } from '../lib/auditLog';
 import { sha256Hex, randomToken } from '../lib/crypto';
-import { groqChatCompletion, GroqError, type ChatMessage } from '../lib/groq';
+import { groqChatCompletion, GroqError, getGroqModel, type ChatMessage } from '../lib/groq';
 import { sendEmail, getGmailProfile, isGmailSendConfigured } from '../lib/gmail';
 import { buildGmailAuthorizeUrl, revokeGmailToken } from '../lib/gmailOAuth';
 import { GmailTokenRepository } from '../lib/gmailTokenRepository';
@@ -141,6 +141,13 @@ internalRoutes.get('/health/detailed', requireServicePermission('finance.connect
     gmailConnected,
     gmailSenderEmail,
     groqConfigured: Boolean(c.env.GROQ_API_KEY),
+    // The resolved model id only (e.g. "openai/gpt-oss-120b") — never the
+    // API key. Safe to expose: it's what Integration Health's Groq card
+    // shows as "Current model", and how it flags "Action required" if
+    // someone has GROQ_MODEL pointed at a deprecated model. `log: false`
+    // — a routine Integration Health page load shouldn't add a log line
+    // every time an Admin opens the page.
+    groqModel: getGroqModel(c.env, false),
     accessTokenExpiresAt: connection?.bundle.access_token_expires_at ?? null,
     lastOverdueCheckRun,
     last30DayAlertRun,
@@ -1444,10 +1451,17 @@ internalRoutes.post('/chat', requireServicePermission('finance.assistant.chat'),
     const text = await groqChatCompletion(c.env, [{ role: 'system', content: augmentedSystem }, ...messages]);
     return c.json({ text, intent: null, paymentData: null });
   } catch (e) {
+    // errorCategory is GroqError's own closed-set category (never a raw
+    // exception message) — same "safe category, never a raw error" shape
+    // as the Gmail test-send/signing-link/crm-invite routes above. Lets
+    // the CRM's Integration Health "Test" action (testGroqAssistant) show
+    // *why* a test failed (timeout/network/http_error/invalid_response)
+    // instead of only "failed".
+    const errorCategory = e instanceof GroqError ? e.category : 'unknown';
     if (e instanceof GroqError && e.category === 'missing_key') {
-      return c.json({ error: 'The assistant is not configured yet. Please contact an administrator.' }, 503);
+      return c.json({ error: 'The assistant is not configured yet. Please contact an administrator.', errorCategory }, 503);
     }
     console.error('[internal/chat]', e instanceof Error ? e.name : 'unknown');
-    return c.json({ error: 'The assistant is temporarily unavailable. Please try again.' }, 502);
+    return c.json({ error: 'The assistant is temporarily unavailable. Please try again.', errorCategory }, 502);
   }
 });

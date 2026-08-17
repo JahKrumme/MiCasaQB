@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../honoTypes';
 import { requireAuth, blockIfPasswordChangeRequired } from '../middleware/auth';
 import { requireSameOrigin } from '../middleware/security';
-import { groqChatCompletion, GroqError, GROQ_MODEL, type ChatMessage } from '../lib/groq';
+import { groqChatCompletion, GroqError, getGroqModel, type ChatMessage } from '../lib/groq';
 import { TokenRepository } from '../lib/tokenRepository';
 import { getActiveCustomerNames, getResidentRates } from './qboApi';
 
@@ -77,7 +77,10 @@ function logChatError(c: Context<AppEnv>, opts: { error: unknown; bodyValid: boo
     sessionValid: !!c.get('user'),
     hasApiKey: !!apiKey,
     apiKeyLength: apiKey?.length ?? 0,
-    model: GROQ_MODEL
+    // false here (never log twice for the one already-logged model choice
+    // groqChatCompletion() itself makes for this same request) — see
+    // getGroqModel()'s own doc comment.
+    model: getGroqModel(c.env, false)
   };
 
   if (error instanceof GroqError) {

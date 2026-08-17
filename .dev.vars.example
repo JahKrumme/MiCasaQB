@@ -23,6 +23,13 @@ GMAIL_REFRESH_TOKEN=your-gmail-oauth-refresh-token
 
 # --- Groq (chat assistant fallback) ---
 GROQ_API_KEY=your-groq-api-key
+# GROQ_MODEL is NOT a secret — it's set as a plain "vars" entry in
+# wrangler.jsonc (default: openai/gpt-oss-120b), not here. Uncomment the
+# line below only to override the model for local `wrangler dev` without
+# editing wrangler.jsonc (.dev.vars values win over wrangler.jsonc vars
+# locally). Never set this to llama-3.3-70b-versatile (retired by Groq
+# 2026-08-16) or another deprecated model — see src/lib/groq.ts.
+# GROQ_MODEL=openai/gpt-oss-120b
 
 # --- Shared secret GitHub Actions sends to trigger scheduled report jobs ---
 CRON_SECRET=REPLACE_WITH_RANDOM_SECRET

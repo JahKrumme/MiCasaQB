@@ -608,4 +608,95 @@ describe('POST /internal/chat', () => {
     const body = (await res.json()) as { intent: string | null };
     expect(body.intent).toBe('record-payment');
   });
+
+  it('calls Groq with the configured GROQ_MODEL (not a hardcoded default) and returns its answer', async () => {
+    const env = createTestEnv({ GROQ_MODEL: 'openai/gpt-oss-120b' });
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.assistant.chat']);
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const sentBody = JSON.parse(init.body as string);
+      expect(sentBody.model).toBe('openai/gpt-oss-120b');
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'Ask Finance > Overview for a live summary.' } }] }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await app.fetch(
+      req('/chat', {
+        method: 'POST',
+        headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ promptVariant: 'finance-assistant', messages: [{ role: 'user', content: 'how do things work here' }] })
+      }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { text: string | null };
+    expect(body.text).toBe('Ask Finance > Overview for a live summary.');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('unwraps a markdown-fenced JSON answer instead of ever returning raw JSON to the caller', async () => {
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.assistant.chat']);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({
+        choices: [{ message: { content: '```json\n{"answer": "Two invoices are overdue."}\n```' } }]
+      }), { status: 200 }))
+    );
+
+    const res = await app.fetch(
+      req('/chat', {
+        method: 'POST',
+        headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ promptVariant: 'finance-assistant', messages: [{ role: 'user', content: 'what is going on' }] })
+      }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { text: string | null };
+    expect(body.text).toBe('Two invoices are overdue.');
+    expect(body.text).not.toContain('{');
+    expect(body.text).not.toContain('```');
+  });
+
+  it('returns a safe errorCategory (never a raw exception) when Groq is unreachable', async () => {
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.assistant.chat']);
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed: connection reset by peer at 10.0.0.5'); }));
+
+    const res = await app.fetch(
+      req('/chat', {
+        method: 'POST',
+        headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ promptVariant: 'finance-assistant', messages: [{ role: 'user', content: 'what is going on' }] })
+      }),
+      env
+    );
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { error: string; errorCategory: string };
+    expect(body.errorCategory).toBe('network');
+    expect(body.error).not.toContain('10.0.0.5'); // never a raw exception message
+    expect(JSON.stringify(body)).not.toContain(env.GROQ_API_KEY);
+  });
+
+  it('returns a malformed-response error (never raw JSON) when Groq sends an unrecognized shape', async () => {
+    const env = createTestEnv();
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.assistant.chat']);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"unexpected": "shape", "no_answer_field": true}' } }] }), { status: 200 }))
+    );
+
+    const res = await app.fetch(
+      req('/chat', {
+        method: 'POST',
+        headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ promptVariant: 'finance-assistant', messages: [{ role: 'user', content: 'what is going on' }] })
+      }),
+      env
+    );
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { error: string; errorCategory: string };
+    expect(body.errorCategory).toBe('invalid_response');
+    expect(body.error).not.toContain('unexpected');
+  });
 });

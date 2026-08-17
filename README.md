@@ -222,6 +222,7 @@ required to run the suite.
 | `FINANCE_INTERNAL_SECRET` | secret, optional | verifies the Mi Casa Operations Hub's signed service assertions on `/internal/*` (see `src/middleware/internalAuth.ts`); unset means those routes just refuse (503) — the rest of the app is unaffected |
 | `INTUIT_ENVIRONMENT` | `wrangler.jsonc` var | `"sandbox"` or `"production"` |
 | `APP_BASE_URL` | `wrangler.jsonc` var | optional fixed hostname for OAuth redirect URIs; leave blank to derive from the request origin |
+| `GROQ_MODEL` | `wrangler.jsonc` var, optional | which Groq model the Finance Assistant calls (see `src/lib/groq.ts`'s `getGroqModel()`); defaults to a current supported production model (`openai/gpt-oss-120b`) if unset — never set this to a model on [Groq's deprecation list](https://console.groq.com/docs/deprecations) |
 
 ## Administrator setup notes
 

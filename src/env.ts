@@ -5,6 +5,12 @@ export interface Env {
   // Non-secret vars (wrangler.jsonc)
   INTUIT_ENVIRONMENT: string;
   APP_BASE_URL: string;
+  // Optional: overrides which Groq model src/lib/groq.ts's getGroqModel()
+  // resolves to. Non-secret (it's just a model id string, not a
+  // credential) — GROQ_API_KEY below remains the only Groq secret. Leave
+  // unset to use the built-in default (a current, supported production
+  // model — see groq.ts).
+  GROQ_MODEL?: string;
   // Stamped at deploy time (short git SHA / ISO build timestamp). Falls back
   // to "dev" locally so wrangler dev / tests don't need them set.
   APP_VERSION: string;

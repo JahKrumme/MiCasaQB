@@ -169,6 +169,28 @@ describe('GET /internal/health/detailed', () => {
     expect(typeof body.groqConfigured).toBe('boolean');
   });
 
+  it('reports the resolved Groq model (default) and never leaks GROQ_API_KEY', async () => {
+    const env = createTestEnv();
+    const token = await signTestAssertion(env.FINANCE_INTERNAL_SECRET!, {
+      sub: 'admin@example.com', org: 'micasa', role: 'admin', permissions: ['finance.connectionHealth.view']
+    });
+    const res = await app.fetch(req('/health/detailed', { headers: { 'X-Service-Assertion': token } }), env);
+    const rawBody = await res.text();
+    expect(rawBody).not.toContain(env.GROQ_API_KEY);
+    const body = JSON.parse(rawBody);
+    expect(body.groqModel).toBe('openai/gpt-oss-120b');
+  });
+
+  it('reports an operator-configured GROQ_MODEL override', async () => {
+    const env = createTestEnv({ GROQ_MODEL: 'qwen/qwen3.6-27b' });
+    const token = await signTestAssertion(env.FINANCE_INTERNAL_SECRET!, {
+      sub: 'admin@example.com', org: 'micasa', role: 'admin', permissions: ['finance.connectionHealth.view']
+    });
+    const res = await app.fetch(req('/health/detailed', { headers: { 'X-Service-Assertion': token } }), env);
+    const body = await res.json() as { groqModel: string };
+    expect(body.groqModel).toBe('qwen/qwen3.6-27b');
+  });
+
   // Regression coverage for the production finding: Integration Health
   // read Monthly Invoice Notice / KanCare Billing Reminder as "Not
   // configured" even when recipients and Gmail were both genuinely fine —

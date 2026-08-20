@@ -20,7 +20,7 @@ describe('TokenRepository optimistic concurrency', () => {
     const realmId = `realm-${crypto.randomUUID()}`;
     const repo = new TokenRepository(env);
 
-    await repo.upsertConnection(realmId, bundle(realmId, 'v1'));
+    await repo.upsertConnection(realmId, realmId, null, bundle(realmId, 'v1'));
     const result = await repo.saveRefreshedTokens(realmId, 1, bundle(realmId, 'v2'));
 
     expect(result.saved).toBe(true);
@@ -34,7 +34,7 @@ describe('TokenRepository optimistic concurrency', () => {
     const realmId = `realm-${crypto.randomUUID()}`;
     const repo = new TokenRepository(env);
 
-    await repo.upsertConnection(realmId, bundle(realmId, 'v1'));
+    await repo.upsertConnection(realmId, realmId, null, bundle(realmId, 'v1'));
     // Someone else already refreshed to v2.
     await repo.saveRefreshedTokens(realmId, 1, bundle(realmId, 'v2'));
 
@@ -49,7 +49,7 @@ describe('TokenRepository optimistic concurrency', () => {
   it('never stores plaintext token fields — only ciphertext and IV columns', async () => {
     const env = createTestEnv();
     const realmId = `realm-${crypto.randomUUID()}`;
-    await new TokenRepository(env).upsertConnection(realmId, bundle(realmId, 'super-secret-access-token'));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, bundle(realmId, 'super-secret-access-token'));
 
     const row = await env.DB.prepare('SELECT * FROM qbo_connections WHERE realm_id = ?').bind(realmId).first<Record<string, unknown>>();
     const rawColumns = JSON.stringify(row);

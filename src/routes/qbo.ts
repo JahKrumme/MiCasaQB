@@ -85,15 +85,22 @@ const routeCrmInitiatedCallback: MiddlewareHandler<AppEnv> = async (c, next) => 
   // CRM_BASE_URL is server-side configuration, never a caller-supplied
   // value — there is no query parameter or header that can influence where
   // this redirects. An arbitrary "return URL" is not accepted from the
-  // request at all.
+  // callback request at all; the only source of a non-default landing page
+  // is the state row's own return_url, itself only ever set by
+  // POST /internal/oauth/authorize-url's own server-side call to
+  // createOAuthState — never by anything client-supplied at callback time.
   const crmBaseUrl = (c.env.CRM_BASE_URL || '').replace(/\/+$/, '');
-  const redirectBase = crmBaseUrl ? `${crmBaseUrl}/finance.html` : '/index.html';
+  const defaultRedirectBase = crmBaseUrl ? `${crmBaseUrl}/finance.html` : '/index.html';
 
   const stateResult = await validateAndConsumeOAuthState(c.env, callbackState, callbackState, stateUserId);
   logCallback('state_validation', { valid: stateResult.ok, reason: stateResult.ok ? undefined : stateResult.reason });
   if (!stateResult.ok) {
-    return c.redirect(`${redirectBase}?qbo=error&reason=state_${stateResult.reason}`, 302);
+    return c.redirect(`${defaultRedirectBase}?qbo=error&reason=state_${stateResult.reason}`, 302);
   }
+
+  const redirectBase = stateResult.returnUrl && crmBaseUrl && stateResult.returnUrl.startsWith(crmBaseUrl) ? stateResult.returnUrl : defaultRedirectBase;
+  const connectionId = stateResult.connectionId;
+  const externalConnectionKey = stateResult.externalConnectionKey;
 
   logCallback('realm_id_present', { present: Boolean(realmId) });
   if (!code || !realmId) {
@@ -101,10 +108,32 @@ const routeCrmInitiatedCallback: MiddlewareHandler<AppEnv> = async (c, next) => 
   }
 
   const repo = new TokenRepository(c.env);
-  const hadExistingConnection = (await repo.getActiveRealmId()) != null;
 
+  // Part 10 — duplicate QuickBooks company protection: if this realm is
+  // already `connected` under a DIFFERENT connection_id, never silently
+  // remap it. Only applies when this attempt carries an explicit
+  // connectionId (the multi-company flow) — a connectionId-less state
+  // (shouldn't happen for the CRM-initiated branch, but defensively) falls
+  // through to the pre-existing reconnect-by-realm behavior below.
+  if (connectionId) {
+    const existingForRealm = await repo.getActiveByRealmId(realmId);
+    if (existingForRealm && existingForRealm.connectionId !== connectionId) {
+      logCallback('duplicate_realm_detected', { existingConnectionId: existingForRealm.connectionId });
+      return c.redirect(
+        `${redirectBase}?qbo=duplicate&connectionId=${encodeURIComponent(connectionId)}&existingConnectionId=${encodeURIComponent(existingForRealm.connectionId)}`,
+        302
+      );
+    }
+  }
+
+  const hadExistingConnection = connectionId
+    ? (await repo.getActiveByRealmId(realmId)) != null || (await repo.getConnectionById(connectionId)) != null
+    : (await repo.getActiveRealmId()) != null;
+
+  let resultConnectionId: string;
   try {
-    await connectNewRealm(c.env, code, realmId, callbackUrl(getBaseUrl(c)));
+    const result = await connectNewRealm(c.env, code, realmId, callbackUrl(getBaseUrl(c)), connectionId ?? undefined, externalConnectionKey ?? null);
+    resultConnectionId = result.connectionId;
     logCallback('token_exchange_status', { ok: true });
   } catch (e) {
     logCallback('token_exchange_status', { ok: false, message: e instanceof Error ? e.message : 'unknown' });
@@ -117,10 +146,15 @@ const routeCrmInitiatedCallback: MiddlewareHandler<AppEnv> = async (c, next) => 
     actor: null,
     action: hadExistingConnection ? 'qbo_reconnected' : 'qbo_connected',
     target: realmId,
-    metadata: { callerEmail: stateUserId.slice('svc:'.length) }
+    metadata: { callerEmail: stateUserId.slice('svc:'.length), connectionId: resultConnectionId }
   });
 
-  return c.redirect(`${redirectBase}?qbo=connected`, 302);
+  // Only append connectionId when this attempt actually carried one (the
+  // new multi-company flow) — the existing single-company flow's redirect
+  // stays byte-for-byte unchanged (?qbo=connected, nothing else) since
+  // finance.js's own redirect handler doesn't expect any extra param.
+  const successUrl = connectionId ? `${redirectBase}?qbo=connected&connectionId=${encodeURIComponent(resultConnectionId)}` : `${redirectBase}?qbo=connected`;
+  return c.redirect(successUrl, 302);
 };
 
 qboRoutes.get('/callback', routeCrmInitiatedCallback, requireAuth, blockIfPasswordChangeRequired, requireRole('admin'), async c => {

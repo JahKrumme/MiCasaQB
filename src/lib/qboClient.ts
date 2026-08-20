@@ -68,7 +68,7 @@ async function performRefresh(env: Env, realmId: string, current: StoredConnecti
   }
 
   const newBundle = tokenResponseToBundle(realmId, current.bundle, tokenResponse);
-  const { saved } = await repo.saveRefreshedTokens(realmId, expectedVersion, newBundle);
+  const { saved } = await repo.saveRefreshedTokens(current.connectionId, expectedVersion, newBundle);
 
   if (!saved) {
     // Another request already persisted a newer token first. Discard our
@@ -118,20 +118,74 @@ export async function forceRefreshAccessToken(env: Env, realmId: string): Promis
   return refreshWithSingleFlight(env, realmId, connection);
 }
 
-export async function connectNewRealm(env: Env, code: string, realmId: string, redirectUri: string): Promise<void> {
+/**
+ * Exchanges the OAuth code and persists the resulting tokens. `connectionId`
+ * is the CRM-minted identifier for a CRM-initiated (multi-company) connect
+ * or reconnect (see src/routes/qbo.ts's routeCrmInitiatedCallback and
+ * src/routes/internal.ts's /oauth/authorize-url). When omitted — the
+ * unchanged staff-facing /connect -> /callback flow in qbo.ts, which has no
+ * connection_id concept — this reuses whatever connection_id already owns
+ * `realmId` (so reconnecting the same company from the staff UI updates the
+ * same row instead of creating an orphan) or mints a fresh one if none
+ * exists yet. Returns the connectionId actually used either way.
+ */
+export async function connectNewRealm(
+  env: Env,
+  code: string,
+  realmId: string,
+  redirectUri: string,
+  connectionId?: string,
+  externalConnectionKey?: string | null
+): Promise<{ connectionId: string }> {
   const tokenResponse = await exchangeCodeForTokens(env, code, redirectUri);
   const bundle = tokenResponseToBundle(realmId, null, tokenResponse);
   const repo = new TokenRepository(env);
-  await repo.upsertConnection(realmId, bundle);
+  const resolvedConnectionId = connectionId ?? (await repo.findAnyByRealmId(realmId))?.connectionId ?? crypto.randomUUID();
+  await repo.upsertConnection(resolvedConnectionId, realmId, externalConnectionKey ?? null, bundle);
+  return { connectionId: resolvedConnectionId };
 }
 
+/**
+ * Soft-disconnects by realm_id — resolves whichever connection_id currently
+ * holds this realm (there can be at most one `connected` row per realm; see
+ * the partial unique index in migrations/0010_multi_connection.sql) and
+ * marks it disconnected (Part 21: tokens cleared, row/audit history
+ * preserved — not a hard delete).
+ */
 export async function disconnectRealm(env: Env, realmId: string): Promise<void> {
   const repo = new TokenRepository(env);
   const connection = await repo.getConnection(realmId).catch(() => null);
   if (connection) {
     await revokeToken(env, connection.bundle.refresh_token);
+    await repo.markDisconnected(connection.connectionId);
   }
-  await repo.deleteConnection(realmId);
+}
+
+/**
+ * Disconnects a specific connection by its connection_id — the multi-
+ * company-aware entry point (src/routes/internal.ts's /oauth/disconnect
+ * when the CRM passes an explicit connectionId). Never falls back to "the
+ * first active connection."
+ */
+export async function disconnectConnectionById(env: Env, connectionId: string): Promise<boolean> {
+  const repo = new TokenRepository(env);
+  const connection = await repo.getConnectionById(connectionId);
+  if (!connection) return false;
+  await revokeToken(env, connection.bundle.refresh_token);
+  await repo.markDisconnected(connectionId);
+  return true;
+}
+
+// Read-only — never creates/updates/deletes anything in QuickBooks (Part
+// 11/19). Used to display the connected company's real name instead of a
+// raw realm_id, and as the "Test Connection" action's underlying call.
+export async function getCompanyInfo(env: Env, realmId: string): Promise<{ companyName: string }> {
+  const data = (await qbApiRequest(env, realmId, `companyinfo/${realmId}?minorversion=65`)) as {
+    CompanyInfo?: { CompanyName?: string; LegalName?: string };
+  };
+  const companyName = data?.CompanyInfo?.CompanyName ?? data?.CompanyInfo?.LegalName;
+  if (!companyName) throw new QboApiError(502, 'QuickBooks CompanyInfo response did not include a company name');
+  return { companyName };
 }
 
 function apiBase(env: Env): string {

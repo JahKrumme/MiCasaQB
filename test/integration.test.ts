@@ -38,7 +38,7 @@ describe('token privacy in browser-facing responses', () => {
       refresh_token_expires_at: now + 1000_000_000,
       realm_id: realmId
     };
-    await new TokenRepository(env).upsertConnection(realmId, bundle);
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, bundle);
 
     const connectedRes = await app.fetch(new Request('https://test.example.com/api/qbo/status', { headers: { Cookie: cookie } }), env);
     const rawBody = await connectedRes.text();

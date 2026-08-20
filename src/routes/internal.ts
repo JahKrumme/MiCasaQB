@@ -11,7 +11,7 @@ import type { Env } from '../env';
 import { requireServiceAssertion, requireServicePermission } from '../middleware/internalAuth';
 import { getBaseUrl } from '../lib/baseUrl';
 import { TokenRepository } from '../lib/tokenRepository';
-import { qbQuery, qbCreate, disconnectRealm, QboApiError } from '../lib/qboClient';
+import { qbQuery, qbCreate, disconnectRealm, disconnectConnectionById, getCompanyInfo, QboApiError } from '../lib/qboClient';
 import { buildInvoiceQuery, InvalidQueryFilterError, type InvoiceQueryFilters } from '../lib/qbql';
 import { buildAuthorizeUrl } from '../lib/intuitOAuth';
 import { createOAuthState } from '../lib/oauthState';
@@ -68,9 +68,25 @@ function handleQboError(e: unknown, label: string, context?: Record<string, bool
   return { error: 'QuickBooks request failed.' };
 }
 
-async function requireConnectedRealm(c: { env: Env }): Promise<string | null> {
+// Resolves which QuickBooks connection a request should use. Backward
+// compatible with every one of this function's ~16 existing call sites
+// below (none of them change): with no explicit X-Connection-Id header —
+// today's only caller shape — this behaves byte-for-byte like the old
+// single-connection getActiveRealmId() whenever exactly one connection is
+// connected. The multi-company cases are new: an explicit X-Connection-Id
+// is resolved strictly (unknown or disconnected -> null, never a guess),
+// and zero-or-more-than-one connections with no explicit id also returns
+// null rather than picking one — Part 22's "no fallback to the first
+// active connection," enforced once here instead of at every call site.
+async function requireConnectedRealm(c: { env: Env; req: { header(name: string): string | undefined } }): Promise<string | null> {
   const repo = new TokenRepository(c.env);
-  return repo.getActiveRealmId();
+  const explicitConnectionId = c.req.header('X-Connection-Id');
+  if (explicitConnectionId) {
+    const connection = await repo.getConnectionById(explicitConnectionId);
+    return connection?.realmId ?? null;
+  }
+  const active = await repo.listActiveConnections();
+  return active.length === 1 ? active[0]!.realmId : null;
 }
 
 internalRoutes.get('/connection-status', requireServicePermission('finance.connectionHealth.view'), async c => {
@@ -1300,19 +1316,52 @@ internalRoutes.post('/payments/record', requireServicePermission('finance.paymen
 // already knows how to recognize (the 'svc:' prefix branch there).
 // ---------------------------------------------------------------------------
 
+// connectionId/accountingEntityId are optional so this route keeps working
+// unchanged for any caller that doesn't send them (none exist today, but
+// this mirrors the same additive-not-breaking discipline as
+// requireConnectedRealm above). When present, they're carried through the
+// opaque, server-side oauth_state row (never trusted back off the client)
+// so the callback in src/routes/qbo.ts knows which CRM accounting entity
+// this connection attempt belongs to and can detect a duplicate-realm
+// connect (Part 10) before ever touching qbo_connections.
 internalRoutes.post('/oauth/authorize-url', requireServicePermission('finance.oauth.connect'), async c => {
   if (!c.env.INTUIT_CLIENT_ID || !c.env.INTUIT_CLIENT_SECRET) {
     return c.json({ status: 'not_configured' });
   }
   const assertion = c.get('serviceAssertion')!;
-  const state = await createOAuthState(c.env, `svc:${assertion.sub}`);
+  const body = await c.req.json().catch(() => ({})) as { connectionId?: unknown; accountingEntityId?: unknown; returnUrl?: unknown };
+  const connectionId = typeof body.connectionId === 'string' && body.connectionId ? body.connectionId : undefined;
+  const externalConnectionKey = typeof body.accountingEntityId === 'string' && body.accountingEntityId ? body.accountingEntityId : undefined;
+  const returnUrl = typeof body.returnUrl === 'string' && body.returnUrl ? body.returnUrl : undefined;
+
+  const state = await createOAuthState(c.env, `svc:${assertion.sub}`, { connectionId, externalConnectionKey, returnUrl });
   const redirectUri = `${getBaseUrl(c)}/api/qbo/callback`;
   const url = buildAuthorizeUrl(c.env, redirectUri, state);
+  // Flat { status, url } — unchanged shape. MiCasaCRM's existing
+  // financeClient.ts/finance.js Settings-tab "Connect QuickBooks" button
+  // already relays this exact response today (res.data.url); nesting it
+  // under a new `data` key here would silently break that live code path.
   return c.json({ status: 'ok', url });
 });
 
+// connectionId is optional for the same reason: omitted, this falls back
+// to the old single-connection behavior (disconnect "the" connection, if
+// exactly one exists) via requireConnectedRealm's own backward-compatible
+// resolution — no existing caller breaks. When present, it disconnects
+// exactly that connection and nothing else, per Part 22 (no cross-company
+// fallback).
 internalRoutes.post('/oauth/disconnect', requireServicePermission('finance.oauth.disconnect'), async c => {
   const assertion = c.get('serviceAssertion')!;
+  const body = await c.req.json().catch(() => ({})) as { connectionId?: unknown };
+  const connectionId = typeof body.connectionId === 'string' && body.connectionId ? body.connectionId : undefined;
+
+  if (connectionId) {
+    const disconnected = await disconnectConnectionById(c.env, connectionId);
+    if (!disconnected) return c.json({ error: 'Connection not found' }, 404);
+    await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: connectionId, metadata: { callerEmail: assertion.sub, connectionId } });
+    return c.json({ success: true });
+  }
+
   const repo = new TokenRepository(c.env);
   const realmId = await repo.getActiveRealmId();
   if (!realmId) return c.json({ success: true, message: 'Already disconnected.' });
@@ -1320,6 +1369,50 @@ internalRoutes.post('/oauth/disconnect', requireServicePermission('finance.oauth
   await disconnectRealm(c.env, realmId);
   await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: realmId, metadata: { callerEmail: assertion.sub } });
   return c.json({ success: true });
+});
+
+// --- Multi-company connection management (Admin Integrations Center) ---
+// Admin-only on the CRM side (integrations.view/quickbooks.test), embedded
+// here as finance.integrations.manage in the signed service assertion —
+// see MiCasaCRM-workers/src/lib/permissions.ts. Never returns a token.
+internalRoutes.get('/connections', requireServicePermission('finance.integrations.manage'), async c => {
+  const repo = new TokenRepository(c.env);
+  const connections = await repo.listConnections();
+  const data = await Promise.all(
+    connections.map(async conn => ({
+      ...conn,
+      companyName: conn.status === 'connected' ? await getCompanyInfo(c.env, conn.realmId).then(r => r.companyName).catch(() => null) : null
+    }))
+  );
+  return c.json({ status: 'ok', data });
+});
+
+internalRoutes.get('/connections/:connectionId', requireServicePermission('finance.integrations.manage'), async c => {
+  const repo = new TokenRepository(c.env);
+  const summary = (await repo.listConnections()).find(conn => conn.connectionId === c.req.param('connectionId'));
+  if (!summary) return c.json({ error: 'Connection not found' }, 404);
+  const companyName = summary.status === 'connected' ? await getCompanyInfo(c.env, summary.realmId).then(r => r.companyName).catch(() => null) : null;
+  return c.json({ status: 'ok', data: { ...summary, companyName } });
+});
+
+// Read-only CompanyInfo call — never creates/updates/deletes QuickBooks
+// data (Part 19). Records a safe last_failure_at marker on the connection
+// row when the call fails, so Integration Health can show "last failure"
+// without ever storing the failure detail itself.
+internalRoutes.post('/connections/:connectionId/test', requireServicePermission('finance.integrations.manage'), async c => {
+  const connectionId = c.req.param('connectionId');
+  const repo = new TokenRepository(c.env);
+  const connection = await repo.getConnectionById(connectionId);
+  if (!connection) return c.json({ error: 'Connection not found' }, 404);
+
+  try {
+    const { companyName } = await getCompanyInfo(c.env, connection.realmId);
+    return c.json({ status: 'ok', data: { companyName, testedAt: Date.now() } });
+  } catch (e) {
+    await repo.recordFailure(connectionId);
+    console.error('[internal ERROR] connection test failed:', e instanceof Error ? e.name : 'unknown');
+    return c.json({ errorCategory: 'test_failed' }, 502);
+  }
 });
 
 // ---------------------------------------------------------------------------

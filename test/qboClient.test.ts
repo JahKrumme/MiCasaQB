@@ -66,7 +66,7 @@ describe('getValidQuickBooksAccessToken', () => {
   it('returns the cached access token when it has more than 5 minutes left', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
 
     const token = await getValidQuickBooksAccessToken(env, realmId);
     expect(token).toBe('initial-access-token');
@@ -76,7 +76,7 @@ describe('getValidQuickBooksAccessToken', () => {
   it('refreshes when the access token is expired, and persists the new tokens', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, expiredBundle(realmId, { refresh_token: 'old-refresh' }));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, expiredBundle(realmId, { refresh_token: 'old-refresh' }));
     mockSuccessfulRefresh('new-access-token', 'new-refresh-token');
 
     const token = await getValidQuickBooksAccessToken(env, realmId);
@@ -93,7 +93,7 @@ describe('getValidQuickBooksAccessToken', () => {
   it('throws QboNotConnectedError-derived error and never returns a token when the DB save fails after a successful Intuit refresh', async () => {
     const baseEnv = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(baseEnv).upsertConnection(realmId, expiredBundle(realmId));
+    await new TokenRepository(baseEnv).upsertConnection(realmId, realmId, null, expiredBundle(realmId));
     mockSuccessfulRefresh('should-never-be-returned', 'should-never-be-saved');
 
     const env = { ...baseEnv, DB: withFailingWrite(baseEnv.DB, 'UPDATE qbo_connections SET') };
@@ -108,7 +108,7 @@ describe('getValidQuickBooksAccessToken', () => {
   it('deduplicates two simultaneous refresh attempts into a single upstream call', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, expiredBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, expiredBundle(realmId));
     mockSuccessfulRefresh('concurrent-access-token', 'concurrent-refresh-token');
 
     const [tokenA, tokenB] = await Promise.all([
@@ -125,7 +125,7 @@ describe('getValidQuickBooksAccessToken', () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
     const repo = new TokenRepository(env);
-    await repo.upsertConnection(realmId, expiredBundle(realmId, { refresh_token: 'stale-refresh' }));
+    await repo.upsertConnection(realmId, realmId, null, expiredBundle(realmId, { refresh_token: 'stale-refresh' }));
 
     fetchMock.mockImplementation(async (url: string) => {
       if (url === TOKEN_URL) {
@@ -144,7 +144,7 @@ describe('getValidQuickBooksAccessToken', () => {
   it('fails with a reauth-required error on invalid_grant when no newer token exists', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, expiredBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, expiredBundle(realmId));
 
     fetchMock.mockImplementation(async (url: string) => {
       if (url === TOKEN_URL) return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
@@ -159,7 +159,7 @@ describe('qbQuery 401-retry-once behavior', () => {
   it('refreshes once and retries once on a 401, then succeeds', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId, { access_token: 'stale-but-not-expired' }));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId, { access_token: 'stale-but-not-expired' }));
 
     let qbApiCallCount = 0;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -191,7 +191,7 @@ describe('qbQuery 401-retry-once behavior', () => {
   it('never loops infinitely — a second consecutive 401 after the one retry throws', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId, { access_token: 'stale-token' }));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId, { access_token: 'stale-token' }));
 
     let qbApiCallCount = 0;
     fetchMock.mockImplementation(async (url: string) => {
@@ -217,7 +217,7 @@ describe('forceRefreshAccessToken', () => {
   it('refreshes even when the current token has not expired', async () => {
     const env = createTestEnv();
     const realmId = uniqueRealmId();
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
     mockSuccessfulRefresh('forced-new-token', 'forced-new-refresh');
 
     const token = await forceRefreshAccessToken(env, realmId);

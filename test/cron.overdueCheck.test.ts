@@ -35,7 +35,7 @@ function freshBundle(realmId: string): TokenBundle {
 }
 
 async function connectRealm(env: ReturnType<typeof createTestEnv>, realmId = 'realm-1') {
-  await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+  await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
   return realmId;
 }
 

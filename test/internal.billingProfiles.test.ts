@@ -8,6 +8,7 @@ import { createTestEnv } from './helpers/testEnv';
 import { signTestAssertion } from './helpers/signAssertion';
 import { TokenRepository, type TokenBundle } from '../src/lib/tokenRepository';
 import { listAuditLog } from '../src/lib/auditLog';
+import { sha256Hex } from '../src/lib/crypto';
 
 const BASE = 'https://test.example.com/internal';
 
@@ -26,12 +27,29 @@ async function connectRealm(env: ReturnType<typeof createTestEnv>) {
     refresh_token_expires_at: now + 1_000_000_000,
     realm_id: realmId
   };
-  await new TokenRepository(env).upsertConnection(realmId, bundle);
+  await new TokenRepository(env).upsertConnection(realmId, realmId, null, bundle);
   return realmId;
 }
 
 function token(secret: string, permissions: string[], sub = 'admin@example.com') {
   return signTestAssertion(secret, { sub, org: 'micasa', role: 'admin', permissions });
+}
+
+// Mirrors src/routes/internal.ts's /invoices/prepare — inserts an
+// invoice_preparation row with the same verification_hash algorithm
+// (payloadHashFor's sha256(JSON.stringify(...))) so tests that only care
+// about /invoices/create's own behavior don't need to round-trip through
+// a full /invoices/prepare call to get a valid preparationId.
+async function preparedBatch(env: ReturnType<typeof createTestEnv>, connectionId: string, billingPeriod: string, proposed: unknown[]): Promise<string> {
+  const preparationId = crypto.randomUUID();
+  const now = Date.now();
+  const verificationHash = await sha256Hex(JSON.stringify({ connectionId, billingPeriod, proposed }));
+  await env.DB.prepare(
+    `INSERT INTO invoice_preparation (preparation_id, connection_id, billing_period, created_by, created_at, expires_at, verification_hash) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(preparationId, connectionId, billingPeriod, 'admin@example.com', now, now + 600_000, verificationHash)
+    .run();
+  return preparationId;
 }
 
 afterEach(() => {
@@ -48,6 +66,7 @@ describe('GET /internal/customers/:id/billing-profile', () => {
 
   it('returns null when no profile has been configured for this customer', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.view']);
     const res = await app.fetch(req('/customers/c-1/billing-profile', { headers: { 'X-Service-Assertion': t } }), env);
     expect(res.status).toBe(200);
@@ -73,6 +92,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('rejects an unknown billing method', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     const res = await app.fetch(
       req('/customers/c-1/billing-profile', {
@@ -87,6 +107,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('rejects flat_monthly with no monthlyRateCents', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     const res = await app.fetch(
       req('/customers/c-1/billing-profile', {
@@ -101,6 +122,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('rejects a zero or negative monthlyRateCents', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     const zero = await app.fetch(
       req('/customers/c-1/billing-profile', {
@@ -126,6 +148,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('rejects daily_rate with no dailyRateCents', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     const res = await app.fetch(
       req('/customers/c-1/billing-profile', {
@@ -140,6 +163,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('rejects a malformed moveInDate', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     const res = await app.fetch(
       req('/customers/c-1/billing-profile', {
@@ -154,6 +178,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('accepts manual billing with no rate fields at all', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     const res = await app.fetch(
       req('/customers/c-1/billing-profile', {
@@ -170,6 +195,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('creates a daily_rate profile, returns it, and records an audit event with before/after values but no clinical data', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage'], 'admin@example.com');
     const res = await app.fetch(
       req('/customers/c-42/billing-profile', {
@@ -197,6 +223,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('changing an existing profile records both before and after values', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t1 = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     await app.fetch(
       req('/customers/c-42/billing-profile', {
@@ -228,6 +255,7 @@ describe('PUT /internal/customers/:id/billing-profile', () => {
 
   it('GET reflects a profile after it has been set', async () => {
     const env = createTestEnv();
+    await connectRealm(env);
     const t1 = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.billingProfile.manage']);
     await app.fetch(
       req('/customers/c-7/billing-profile', {
@@ -388,7 +416,21 @@ describe('POST /internal/invoices/prepare — mixed billing methods', () => {
 describe('POST /internal/invoices/create — daily_rate QBO payload', () => {
   it('sends Qty = billable days and UnitPrice = daily rate, with Amount exactly equal to their product, plus a Description breakdown', async () => {
     const env = createTestEnv();
-    await connectRealm(env);
+    const connectionId = await connectRealm(env);
+    const preview = [
+      {
+        customerId: 'c-daily-full',
+        customerName: 'Daily Full Month Resident',
+        amount: 31 * 220,
+        invoiceDate: '2026-08-20',
+        dueDate: '2026-09-01',
+        billingMethod: 'daily_rate',
+        qty: 31,
+        unitPrice: 220,
+        description: 'Residential Care\nAug 1–Aug 31, 2026\n31 days × $220.00/day'
+      }
+    ];
+    const preparationId = await preparedBatch(env, connectionId, '2026-08', preview);
     const created: Record<string, unknown>[] = [];
     vi.stubGlobal(
       'fetch',
@@ -413,19 +455,8 @@ describe('POST /internal/invoices/create — daily_rate QBO payload', () => {
         body: JSON.stringify({
           confirm: true,
           idempotencyKey: 'daily-rate-create-1',
-          preview: [
-            {
-              customerId: 'c-daily-full',
-              customerName: 'Daily Full Month Resident',
-              amount: 31 * 220,
-              invoiceDate: '2026-08-20',
-              dueDate: '2026-09-01',
-              billingMethod: 'daily_rate',
-              qty: 31,
-              unitPrice: 220,
-              description: 'Residential Care\nAug 1–Aug 31, 2026\n31 days × $220.00/day'
-            }
-          ]
+          preparationId,
+          preview
         })
       }),
       env
@@ -447,7 +478,20 @@ describe('POST /internal/invoices/create — daily_rate QBO payload', () => {
 
   it('rejects a tampered/inconsistent daily-rate row rather than creating a mismatched invoice', async () => {
     const env = createTestEnv();
-    await connectRealm(env);
+    const connectionId = await connectRealm(env);
+    const preview = [
+      {
+        customerId: 'c-daily-full',
+        customerName: 'Daily Full Month Resident',
+        amount: 999999, // does not equal qty * unitPrice
+        invoiceDate: '2026-08-20',
+        dueDate: '2026-09-01',
+        billingMethod: 'daily_rate',
+        qty: 31,
+        unitPrice: 220
+      }
+    ];
+    const preparationId = await preparedBatch(env, connectionId, '2026-08', preview);
     const created: unknown[] = [];
     vi.stubGlobal(
       'fetch',
@@ -470,18 +514,8 @@ describe('POST /internal/invoices/create — daily_rate QBO payload', () => {
         body: JSON.stringify({
           confirm: true,
           idempotencyKey: 'daily-rate-tampered-1',
-          preview: [
-            {
-              customerId: 'c-daily-full',
-              customerName: 'Daily Full Month Resident',
-              amount: 999999, // does not equal qty * unitPrice
-              invoiceDate: '2026-08-20',
-              dueDate: '2026-09-01',
-              billingMethod: 'daily_rate',
-              qty: 31,
-              unitPrice: 220
-            }
-          ]
+          preparationId,
+          preview
         })
       }),
       env
@@ -495,7 +529,9 @@ describe('POST /internal/invoices/create — daily_rate QBO payload', () => {
 
   it('leaves flat_monthly/legacy invoice creation completely unchanged (Qty:1, UnitPrice = amount, no Description)', async () => {
     const env = createTestEnv();
-    await connectRealm(env);
+    const connectionId = await connectRealm(env);
+    const preview = [{ customerId: 'c-flat', customerName: 'Flat Monthly Resident', amount: 4500, invoiceDate: '2026-08-20', dueDate: '2026-09-01' }];
+    const preparationId = await preparedBatch(env, connectionId, '2026-08', preview);
     const created: Record<string, unknown>[] = [];
     vi.stubGlobal(
       'fetch',
@@ -518,7 +554,8 @@ describe('POST /internal/invoices/create — daily_rate QBO payload', () => {
         body: JSON.stringify({
           confirm: true,
           idempotencyKey: 'flat-create-1',
-          preview: [{ customerId: 'c-flat', customerName: 'Flat Monthly Resident', amount: 4500, invoiceDate: '2026-08-20', dueDate: '2026-09-01' }]
+          preparationId,
+          preview
         })
       }),
       env

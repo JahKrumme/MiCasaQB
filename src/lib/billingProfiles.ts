@@ -1,11 +1,13 @@
 import type { Env } from '../env';
 import type { BillingMethod, BillingProfile } from './billingCalculator';
 
-// Thin D1 access layer over the billing_profiles table (migrations/0007).
-// Every read/write is keyed by qbo_customer_id — the QuickBooks customer
-// id is the only identity this table ever needs, since QBO is the system
-// of record for the customer itself. Calculation logic never lives here;
-// see billingCalculator.ts.
+// Thin D1 access layer over the billing_profiles table (migrations/0007,
+// rescoped by 0011). Keyed by (connection_id, qbo_customer_id) — the
+// QuickBooks customer id alone is NOT a stable identity: it's a small
+// sequential integer assigned per QuickBooks company, so two different
+// connected companies can and do have a customer with the same id (see
+// docs/CUSTOMER_MAPPING.md). Calculation logic never lives here; see
+// billingCalculator.ts.
 
 export interface StoredBillingProfile extends BillingProfile {
   qboCustomerId: string;
@@ -42,18 +44,19 @@ function toStoredProfile(row: BillingProfileRow): StoredBillingProfile {
   };
 }
 
-export async function getBillingProfile(env: Env, qboCustomerId: string): Promise<StoredBillingProfile | null> {
-  const row = await env.DB.prepare(`SELECT * FROM billing_profiles WHERE qbo_customer_id = ?`)
-    .bind(qboCustomerId)
+export async function getBillingProfile(env: Env, connectionId: string, qboCustomerId: string): Promise<StoredBillingProfile | null> {
+  const row = await env.DB.prepare(`SELECT * FROM billing_profiles WHERE connection_id = ? AND qbo_customer_id = ?`)
+    .bind(connectionId, qboCustomerId)
     .first<BillingProfileRow>();
   return row ? toStoredProfile(row) : null;
 }
 
 // Used by /invoices/prepare and /invoices/create to look up every
 // configured profile in one query rather than one round trip per
-// customer.
-export async function getAllBillingProfiles(env: Env): Promise<Map<string, StoredBillingProfile>> {
-  const { results } = await env.DB.prepare(`SELECT * FROM billing_profiles`).all<BillingProfileRow>();
+// customer. Scoped to a single connection — never returns another
+// company's profiles, even when their qbo_customer_id values collide.
+export async function getAllBillingProfiles(env: Env, connectionId: string): Promise<Map<string, StoredBillingProfile>> {
+  const { results } = await env.DB.prepare(`SELECT * FROM billing_profiles WHERE connection_id = ?`).bind(connectionId).all<BillingProfileRow>();
   const map = new Map<string, StoredBillingProfile>();
   for (const row of results ?? []) {
     map.set(row.qbo_customer_id, toStoredProfile(row));
@@ -77,6 +80,7 @@ export interface BillingProfileInput {
 // caller already has in hand.
 export async function upsertBillingProfile(
   env: Env,
+  connectionId: string,
   qboCustomerId: string,
   input: BillingProfileInput,
   updatedBy: string | null
@@ -84,9 +88,9 @@ export async function upsertBillingProfile(
   const now = Date.now();
   await env.DB.prepare(
     `INSERT INTO billing_profiles
-       (qbo_customer_id, billing_method, monthly_rate_cents, daily_rate_cents, move_in_date, move_out_date, billing_effective_date, updated_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (qbo_customer_id) DO UPDATE SET
+       (connection_id, qbo_customer_id, billing_method, monthly_rate_cents, daily_rate_cents, move_in_date, move_out_date, billing_effective_date, updated_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (connection_id, qbo_customer_id) DO UPDATE SET
        billing_method = excluded.billing_method,
        monthly_rate_cents = excluded.monthly_rate_cents,
        daily_rate_cents = excluded.daily_rate_cents,
@@ -97,6 +101,7 @@ export async function upsertBillingProfile(
        updated_at = excluded.updated_at`
   )
     .bind(
+      connectionId,
       qboCustomerId,
       input.billingMethod,
       input.monthlyRateCents,
@@ -110,7 +115,7 @@ export async function upsertBillingProfile(
     )
     .run();
 
-  const saved = await getBillingProfile(env, qboCustomerId);
+  const saved = await getBillingProfile(env, connectionId, qboCustomerId);
   if (!saved) throw new Error('Billing profile upsert did not persist');
   return saved;
 }

@@ -1,0 +1,12 @@
+-- Multi-company QuickBooks — Stage 3. internal_action_tokens (migration
+-- 0006) records a prepare -> confirm -> record split for write actions
+-- (currently only record_payment) but never bound WHICH QuickBooks
+-- connection a token was issued for. /payments/confirm resolved no
+-- connection at all, and /payments/record resolved its own connection
+-- fresh from whatever X-Connection-Id header the caller sent at record
+-- time — with colliding customer/invoice ids across companies (the norm,
+-- not the exception; see docs/CUSTOMER_MAPPING.md), a token minted while
+-- confirming a payment in one company could be replayed against a
+-- different company. See src/routes/internal.ts's /payments/confirm and
+-- /payments/record for the enforcement this column enables.
+ALTER TABLE internal_action_tokens ADD COLUMN connection_id TEXT;

@@ -22,7 +22,7 @@ async function connectRealm(env: ReturnType<typeof createTestEnv>) {
     refresh_token_expires_at: now + 1_000_000_000,
     realm_id: realmId
   };
-  await new TokenRepository(env).upsertConnection(realmId, bundle);
+  await new TokenRepository(env).upsertConnection(realmId, realmId, null, bundle);
   return realmId;
 }
 

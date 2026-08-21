@@ -58,7 +58,7 @@ describe('role-based access', () => {
   it('blocks a read-only user from write operations (create-resident) but allows read operations (overdue-summary)', async () => {
     const env = createTestEnv();
     const realmId = `realm-${crypto.randomUUID()}`;
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
     const { cookie } = await signIn(env, 'viewer@micasacarehomes.example', 'read_only');
 
     const writeRes = await app.fetch(
@@ -84,7 +84,7 @@ describe('role-based access', () => {
   it('lets staff perform write operations that read-only cannot', async () => {
     const env = createTestEnv();
     const realmId = `realm-${crypto.randomUUID()}`;
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
     const { cookie } = await signIn(env, 'staffer@micasacarehomes.example', 'staff');
 
     const res = await app.fetch(
@@ -103,7 +103,7 @@ describe('organization-level QuickBooks connection', () => {
   it('a brand-new user can immediately use the existing QuickBooks connection without connecting it themselves', async () => {
     const env = createTestEnv();
     const realmId = `realm-${crypto.randomUUID()}`;
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
 
     // The connection was never touched by this user — it pre-dates their account entirely.
     const { cookie } = await signIn(env, 'day-one-new-hire@micasacarehomes.example', 'staff');
@@ -117,7 +117,7 @@ describe('organization-level QuickBooks connection', () => {
   it('rejects non-admins from disconnecting QuickBooks', async () => {
     const env = createTestEnv();
     const realmId = `realm-${crypto.randomUUID()}`;
-    await new TokenRepository(env).upsertConnection(realmId, freshBundle(realmId));
+    await new TokenRepository(env).upsertConnection(realmId, realmId, null, freshBundle(realmId));
     const { cookie: staffCookie } = await signIn(env, 'staffer@micasacarehomes.example', 'staff');
     const { cookie: readOnlyCookie } = await signIn(env, 'viewer@micasacarehomes.example', 'read_only');
 

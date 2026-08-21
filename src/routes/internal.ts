@@ -11,7 +11,7 @@ import type { Env } from '../env';
 import { requireServiceAssertion, requireServicePermission } from '../middleware/internalAuth';
 import { getBaseUrl } from '../lib/baseUrl';
 import { TokenRepository } from '../lib/tokenRepository';
-import { qbQuery, qbCreate, disconnectRealm, QboApiError } from '../lib/qboClient';
+import { qbQuery, qbCreate, disconnectRealm, disconnectConnectionById, getCompanyInfo, QboApiError } from '../lib/qboClient';
 import { buildInvoiceQuery, InvalidQueryFilterError, type InvoiceQueryFilters } from '../lib/qbql';
 import { buildAuthorizeUrl } from '../lib/intuitOAuth';
 import { createOAuthState } from '../lib/oauthState';
@@ -68,14 +68,42 @@ function handleQboError(e: unknown, label: string, context?: Record<string, bool
   return { error: 'QuickBooks request failed.' };
 }
 
-async function requireConnectedRealm(c: { env: Env }): Promise<string | null> {
+// Resolves which QuickBooks connection a request should use. Backward
+// compatible with every one of this function's ~16 existing call sites
+// below: with no explicit X-Connection-Id header — the legacy caller
+// shape — this behaves byte-for-byte like the old single-connection
+// getActiveRealmId() whenever exactly one connection is connected. The
+// multi-company cases are new: an explicit X-Connection-Id is resolved
+// strictly (unknown or disconnected -> null, never a guess), and
+// zero-or-more-than-one connections with no explicit id also returns
+// null rather than picking one — Part 22's "no fallback to the first
+// active connection," enforced once here instead of at every call site.
+//
+// Returns both connectionId and realmId (not just realmId) — Stage 3
+// added connectionId because a handful of call sites (billing profiles,
+// invoice preparation, payment confirmation) need to bind their own D1
+// state to the connection itself, not just to the QuickBooks realm, so
+// that state can never be read or replayed under a different connection.
+// Most call sites still only destructure realmId and are unaffected.
+interface ConnectedScope {
+  connectionId: string;
+  realmId: string;
+}
+
+async function requireConnectedRealm(c: { env: Env; req: { header(name: string): string | undefined } }): Promise<ConnectedScope | null> {
   const repo = new TokenRepository(c.env);
-  return repo.getActiveRealmId();
+  const explicitConnectionId = c.req.header('X-Connection-Id');
+  if (explicitConnectionId) {
+    const connection = await repo.getConnectionById(explicitConnectionId);
+    return connection ? { connectionId: connection.connectionId, realmId: connection.realmId } : null;
+  }
+  const active = await repo.listActiveConnections();
+  return active.length === 1 ? { connectionId: active[0]!.connectionId, realmId: active[0]!.realmId } : null;
 }
 
 internalRoutes.get('/connection-status', requireServicePermission('finance.connectionHealth.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  return c.json({ connected: !!realmId, reconnectionRequired: !realmId });
+  const scope = await requireConnectedRealm(c);
+  return c.json({ connected: !!scope, reconnectionRequired: !scope });
 });
 
 // Shared "what happened on the last real run of this scheduled job" lookup
@@ -99,7 +127,8 @@ async function lastScheduledRunSummary(env: Env, succeededAction: AuditAction, f
 // "configured" here means credentials are present, not that they're
 // verified working, which this page's own labels make clear.
 internalRoutes.get('/health/detailed', requireServicePermission('finance.connectionHealth.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
+  const scope = await requireConnectedRealm(c);
+  const realmId = scope?.realmId ?? null;
   // accessTokenExpiresAt doubles as an honest "last token refresh" proxy on
   // the CRM's Integration Health page: access tokens are short-lived
   // (~1hr) and refreshed automatically on demand (see qboClient.ts), so a
@@ -359,8 +388,9 @@ internalRoutes.post('/gmail/crm-invite', requireServicePermission('finance.gmail
 });
 
 internalRoutes.get('/follow-up-summary', requireServicePermission('finance.followUps.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
 
   try {
     const today = new Date();
@@ -428,8 +458,9 @@ internalRoutes.post('/payments/:id/resolve-follow-up-task', requireServicePermis
 // ---------------------------------------------------------------------------
 
 internalRoutes.get('/customers', requireServicePermission('finance.customers.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
   try {
     const search = (c.req.query('search') || '').toLowerCase();
     const data = await qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100');
@@ -452,8 +483,9 @@ internalRoutes.get('/customers', requireServicePermission('finance.customers.vie
 });
 
 internalRoutes.get('/customers/:id', requireServicePermission('finance.customers.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
   try {
     const id = c.req.param('id');
     const custData = await qbQuery(c.env, realmId, `SELECT * FROM Customer WHERE Id = '${id}'`);
@@ -486,8 +518,9 @@ internalRoutes.get('/customers/:id', requireServicePermission('finance.customers
 });
 
 internalRoutes.post('/customers/prepare', requireServicePermission('finance.customers.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
   try {
     const { name, paymentType, monthlyRate, moveInDate } = (await c.req.json()) as {
       name: string; paymentType: string; monthlyRate: number; moveInDate: string;
@@ -502,8 +535,9 @@ internalRoutes.post('/customers/prepare', requireServicePermission('finance.cust
 });
 
 internalRoutes.post('/customers/confirm', requireServicePermission('finance.customers.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
   const assertion = c.get('serviceAssertion')!;
   try {
     const body = (await c.req.json()) as { name?: unknown; confirm?: unknown };
@@ -584,20 +618,24 @@ function validateBillingProfileInput(body: unknown): { ok: true; input: BillingP
 }
 
 internalRoutes.get('/customers/:id/billing-profile', requireServicePermission('finance.billingProfile.view'), async c => {
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
   const id = c.req.param('id');
-  const profile = await getBillingProfile(c.env, id);
+  const profile = await getBillingProfile(c.env, scope.connectionId, id);
   return c.json({ profile });
 });
 
 internalRoutes.put('/customers/:id/billing-profile', requireServicePermission('finance.billingProfile.manage'), async c => {
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
   const id = c.req.param('id');
   const assertion = c.get('serviceAssertion')!;
   const body = await c.req.json().catch(() => null);
   const validated = validateBillingProfileInput(body);
   if (!validated.ok) return c.json({ error: validated.error }, 400);
 
-  const before = await getBillingProfile(c.env, id);
-  const after = await upsertBillingProfile(c.env, id, validated.input, assertion.sub);
+  const before = await getBillingProfile(c.env, scope.connectionId, id);
+  const after = await upsertBillingProfile(c.env, scope.connectionId, id, validated.input, assertion.sub);
 
   await recordAuditEvent(c.env, {
     actor: null,
@@ -689,8 +727,8 @@ interface BillingAnalysisRow {
   conflictsWithExisting: boolean;
 }
 
-async function analyzeBillingForCustomers(env: Env, realmId: string, customers: QboCustomer[]): Promise<BillingAnalysisRow[]> {
-  const [historyByCustomer, existingProfiles] = await Promise.all([getInvoiceHistoryByCustomer(env, realmId), getAllBillingProfiles(env)]);
+async function analyzeBillingForCustomers(env: Env, connectionId: string, realmId: string, customers: QboCustomer[]): Promise<BillingAnalysisRow[]> {
+  const [historyByCustomer, existingProfiles] = await Promise.all([getInvoiceHistoryByCustomer(env, realmId), getAllBillingProfiles(env, connectionId)]);
   const rows: BillingAnalysisRow[] = [];
   for (const cu of customers) {
     const customerId = cu.Id;
@@ -719,12 +757,13 @@ async function analyzeBillingForCustomers(env: Env, realmId: string, customers: 
 }
 
 internalRoutes.post('/billing-analysis/run', requireServicePermission('finance.billingProfile.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId, connectionId } = scope;
   try {
     const custData = await qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100');
     const customers = (custData.QueryResponse?.Customer ?? []) as QboCustomer[];
-    const results = await analyzeBillingForCustomers(c.env, realmId, customers);
+    const results = await analyzeBillingForCustomers(c.env, connectionId, realmId, customers);
     const summary = {
       totalCustomers: results.length,
       flatMonthly: results.filter(r => r.suggestedMethod === 'flat_monthly').length,
@@ -739,8 +778,9 @@ internalRoutes.post('/billing-analysis/run', requireServicePermission('finance.b
 });
 
 internalRoutes.post('/billing-analysis/bulk-apply', requireServicePermission('finance.billingProfile.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId, connectionId } = scope;
   const assertion = c.get('serviceAssertion')!;
   try {
     const body = (await c.req.json().catch(() => null)) as { customerIds?: unknown } | null;
@@ -760,7 +800,7 @@ internalRoutes.post('/billing-analysis/bulk-apply', requireServicePermission('fi
     // /invoices/create never trusts a client-supplied "already invoiced"
     // flag. Only a suggestion this route itself just computed as High
     // confidence, for a customer with no existing profile, is ever written.
-    const rows = await analyzeBillingForCustomers(c.env, realmId, relevantCustomers);
+    const rows = await analyzeBillingForCustomers(c.env, connectionId, realmId, relevantCustomers);
     const rowById = new Map(rows.map(r => [r.customerId, r]));
 
     const applied: { customerId: string; customerName: string; billingMethod: BillingMethod; monthlyRateCents: number | null; dailyRateCents: number | null; billingEffectiveDate: string | null }[] = [];
@@ -789,7 +829,7 @@ internalRoutes.post('/billing-analysis/bulk-apply', requireServicePermission('fi
         moveOutDate: null,
         billingEffectiveDate: row.suggestedBillingEffectiveDate
       };
-      const after = await upsertBillingProfile(c.env, id, input, assertion.sub);
+      const after = await upsertBillingProfile(c.env, connectionId, id, input, assertion.sub);
       await recordAuditEvent(c.env, {
         actor: null,
         action: 'finance_billing_profile_updated',
@@ -835,8 +875,9 @@ internalRoutes.post('/billing-analysis/bulk-apply', requireServicePermission('fi
 // ---------------------------------------------------------------------------
 
 internalRoutes.get('/invoices', requireServicePermission('finance.invoices.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
 
   // Every filter is allowlisted/validated by buildInvoiceQuery() itself —
   // nothing here is concatenated into the query string directly. An
@@ -881,8 +922,9 @@ internalRoutes.get('/invoices', requireServicePermission('finance.invoices.view'
 });
 
 internalRoutes.get('/invoices/:id', requireServicePermission('finance.invoices.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
   try {
     const id = c.req.param('id');
     const data = await qbQuery(c.env, realmId, `SELECT * FROM Invoice WHERE Id = '${id}'`);
@@ -936,14 +978,22 @@ async function getInvoicedCustomerIdsThisMonth(env: Env, realmId: string): Promi
   return new Set(existingInvoices.map(inv => inv.CustomerRef?.value).filter((v): v is string => Boolean(v)));
 }
 
+// How long a prepared batch's preparationId stays valid for /invoices/create
+// to confirm — long enough for an Admin to review the preview and click
+// Confirm, short enough that a stale batch can't be replayed much later
+// against QuickBooks state that's since changed.
+const INVOICE_PREPARATION_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
 // Normalized preview schema — see MiCasaCRM-workers financeService.ts's
 // normalizePreview(), which independently recomputes every total below
 // rather than trusting this response as-is. This route's own `summary` and
 // `verification` are a courtesy (and let this route's own regression tests
 // assert on them directly); the CRM never treats them as authoritative.
 internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoices.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId, connectionId } = scope;
+  const assertion = c.get('serviceAssertion')!;
   try {
     const today = new Date();
     const billingPeriod = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
@@ -955,7 +1005,7 @@ internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoi
       qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100'),
       getInvoicedCustomerIdsThisMonth(c.env, realmId),
       getResidentRatesByCustomerId(c.env, realmId),
-      getAllBillingProfiles(c.env)
+      getAllBillingProfiles(c.env, connectionId)
     ]);
 
     const customers = (custData.QueryResponse?.Customer ?? []) as QboCustomer[];
@@ -1053,7 +1103,22 @@ internalRoutes.post('/invoices/prepare', requireServicePermission('finance.invoi
     const summary = { proposedCount: proposed.length, proposedTotal: centsToDollars(proposedTotalCents), skippedCount: skipped.length };
     const verification = { valid: errors.length === 0, errors };
 
-    return c.json({ billingPeriod, proposed, skipped, summary, verification });
+    // Binds this batch to the exact connection + content it was computed
+    // for, so /invoices/create can refuse a preview array that's been
+    // resubmitted under a different company or edited outside this
+    // response (Stage 3 — see migrations/0013_invoice_preparation.sql).
+    // Never trust that a client-round-tripped connectionId/preview array
+    // still matches what was actually prepared here.
+    const preparationId = crypto.randomUUID();
+    const now = Date.now();
+    const verificationHash = await payloadHashFor({ connectionId, billingPeriod, proposed });
+    await c.env.DB.prepare(
+      `INSERT INTO invoice_preparation (preparation_id, connection_id, billing_period, created_by, created_at, expires_at, verification_hash) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(preparationId, connectionId, billingPeriod, assertion.sub, now, now + INVOICE_PREPARATION_TTL_MS, verificationHash)
+      .run();
+
+    return c.json({ preparationId, billingPeriod, proposed, skipped, summary, verification });
   } catch (e) {
     return c.json(handleQboError(e, 'invoices/prepare'), 502);
   }
@@ -1064,13 +1129,15 @@ function isPositiveIntLike(value: unknown): value is number {
 }
 
 internalRoutes.post('/invoices/create', requireServicePermission('finance.invoices.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId, connectionId } = scope;
   const assertion = c.get('serviceAssertion')!;
   try {
     const body = (await c.req.json()) as {
       confirm?: unknown;
       idempotencyKey?: unknown;
+      preparationId?: unknown;
       preview?: {
         customerId?: string;
         customerName?: string;
@@ -1085,7 +1152,32 @@ internalRoutes.post('/invoices/create', requireServicePermission('finance.invoic
     };
     if (body.confirm !== true) return c.json({ error: 'confirm:true is required' }, 400);
     if (typeof body.idempotencyKey !== 'string' || !body.idempotencyKey) return c.json({ error: 'idempotencyKey is required' }, 400);
+    if (typeof body.preparationId !== 'string' || !body.preparationId) return c.json({ error: 'preparationId is required' }, 400);
     const preview = Array.isArray(body.preview) ? body.preview : [];
+
+    // Binds this confirmation back to the exact /invoices/prepare batch it
+    // claims to come from (Stage 3 — see migrations/0013_invoice_preparation.sql).
+    // Nothing here trusts the request's own connectionId/preview content
+    // until it's been checked against what was actually prepared: a batch
+    // prepared for one company can never be confirmed against another,
+    // even if both happen to have a customer with the same QuickBooks id.
+    const prep = await c.env.DB.prepare(`SELECT * FROM invoice_preparation WHERE preparation_id = ?`)
+      .bind(body.preparationId)
+      .first<{ connection_id: string; billing_period: string; expires_at: number; verification_hash: string; used_at: number | null }>();
+    if (!prep) return c.json({ error: 'Invalid or expired invoice preparation. Please re-run Prepare Invoices.' }, 400);
+    if (prep.used_at) return c.json({ error: 'This invoice batch has already been confirmed.' }, 400);
+    if (prep.expires_at < Date.now()) return c.json({ error: 'This invoice batch has expired. Please re-run Prepare Invoices.' }, 400);
+    if (prep.connection_id !== connectionId) {
+      return c.json({ error: 'This invoice batch was prepared for a different QuickBooks company.' }, 400);
+    }
+    const expectedHash = await payloadHashFor({ connectionId: prep.connection_id, billingPeriod: prep.billing_period, proposed: preview });
+    if (expectedHash !== prep.verification_hash) {
+      return c.json({ error: 'The submitted invoices do not match the prepared batch. Please re-run Prepare Invoices.' }, 400);
+    }
+    const claim = await c.env.DB.prepare(`UPDATE invoice_preparation SET used_at = ? WHERE preparation_id = ? AND used_at IS NULL`)
+      .bind(Date.now(), body.preparationId)
+      .run();
+    if ((claim.meta.changes ?? 0) === 0) return c.json({ error: 'This invoice batch has already been confirmed.' }, 400);
 
     // Re-verify against QuickBooks state fetched right now — never trust a
     // client-round-tripped "already invoiced" flag, which may be stale by
@@ -1192,8 +1284,9 @@ async function payloadHashFor(payload: unknown): Promise<string> {
 }
 
 internalRoutes.post('/payments/prepare', requireServicePermission('finance.payments.view'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId } = scope;
   try {
     const { customerName, amount } = (await c.req.json()) as { customerName: string; amount?: number | null };
     const custData = await qbQuery(c.env, realmId, 'SELECT * FROM Customer WHERE Active = true MAXRESULTS 100');
@@ -1227,6 +1320,15 @@ internalRoutes.post('/payments/prepare', requireServicePermission('finance.payme
 });
 
 internalRoutes.post('/payments/confirm', requireServicePermission('finance.payments.manage'), async c => {
+  // Resolves and binds a connection at confirm time — previously this
+  // route resolved no connection at all, so a token minted here carried no
+  // record of which company it was for. Since customer/invoice ids are
+  // small per-company integers (not globally unique — see
+  // docs/CUSTOMER_MAPPING.md), that made a token confirmed under one
+  // company replayable against another at /payments/record time whenever
+  // both happen to have matching ids. See migrations/0012_action_tokens_scope.sql.
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
   const assertion = c.get('serviceAssertion')!;
   const body = (await c.req.json()) as { customerId?: unknown; invoiceId?: unknown; paymentAmount?: unknown; paymentDate?: unknown };
   if (typeof body.customerId !== 'string' || typeof body.invoiceId !== 'string' || typeof body.paymentAmount !== 'number' || typeof body.paymentDate !== 'string') {
@@ -1239,15 +1341,16 @@ internalRoutes.post('/payments/confirm', requireServicePermission('finance.payme
   const now = Date.now();
 
   await c.env.DB.prepare(
-    `INSERT INTO internal_action_tokens (token_hash, action, payload_hash, created_by, created_at, expires_at) VALUES (?, 'record_payment', ?, ?, ?, ?)`
-  ).bind(tokenHash, payloadHash, assertion.sub, now, now + ACTION_TOKEN_TTL_MS).run();
+    `INSERT INTO internal_action_tokens (token_hash, action, payload_hash, created_by, created_at, expires_at, connection_id) VALUES (?, 'record_payment', ?, ?, ?, ?, ?)`
+  ).bind(tokenHash, payloadHash, assertion.sub, now, now + ACTION_TOKEN_TTL_MS, scope.connectionId).run();
 
   return c.json({ token, expiresInSeconds: ACTION_TOKEN_TTL_MS / 1000, ...payload });
 });
 
 internalRoutes.post('/payments/record', requireServicePermission('finance.payments.manage'), async c => {
-  const realmId = await requireConnectedRealm(c);
-  if (!realmId) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ error: 'QuickBooks is not connected', reconnectionRequired: true }, 503);
+  const { realmId, connectionId } = scope;
   const assertion = c.get('serviceAssertion')!;
 
   const body = (await c.req.json()) as { token?: unknown; customerId?: unknown; invoiceId?: unknown; paymentAmount?: unknown; paymentDate?: unknown };
@@ -1259,12 +1362,21 @@ internalRoutes.post('/payments/record', requireServicePermission('finance.paymen
 
   const tokenHash = await sha256Hex(body.token);
   const row = await c.env.DB.prepare(`SELECT * FROM internal_action_tokens WHERE token_hash = ?`).bind(tokenHash).first<{
-    action: string; payload_hash: string; expires_at: number; used_at: number | null;
+    action: string; payload_hash: string; expires_at: number; used_at: number | null; connection_id: string | null;
   }>();
   if (!row) return c.json({ error: 'Invalid or expired confirmation token' }, 404);
   if (row.action !== 'record_payment') return c.json({ error: 'Invalid or expired confirmation token' }, 404);
   if (row.used_at) return c.json({ error: 'Invalid or expired confirmation token' }, 404);
   if (row.expires_at < Date.now()) return c.json({ error: 'Invalid or expired confirmation token' }, 404);
+  // The connection resolved for THIS record request must be the exact one
+  // the token was confirmed under — never a different company, even one
+  // that happens to have a customer/invoice with matching ids. Left
+  // unenforced only for tokens confirmed before migration 0012 shipped
+  // (connection_id is null on those legacy rows, which can only exist
+  // during the single-connection era this null represents).
+  if (row.connection_id !== null && row.connection_id !== connectionId) {
+    return c.json({ error: 'Confirmation token was issued for a different QuickBooks company' }, 400);
+  }
   const expectedHash = await payloadHashFor(payload);
   if (expectedHash !== row.payload_hash) return c.json({ error: 'Confirmation token does not match the submitted payment' }, 400);
 
@@ -1300,26 +1412,108 @@ internalRoutes.post('/payments/record', requireServicePermission('finance.paymen
 // already knows how to recognize (the 'svc:' prefix branch there).
 // ---------------------------------------------------------------------------
 
+// connectionId/accountingEntityId are optional so this route keeps working
+// unchanged for any caller that doesn't send them (none exist today, but
+// this mirrors the same additive-not-breaking discipline as
+// requireConnectedRealm above). When present, they're carried through the
+// opaque, server-side oauth_state row (never trusted back off the client)
+// so the callback in src/routes/qbo.ts knows which CRM accounting entity
+// this connection attempt belongs to and can detect a duplicate-realm
+// connect (Part 10) before ever touching qbo_connections.
 internalRoutes.post('/oauth/authorize-url', requireServicePermission('finance.oauth.connect'), async c => {
   if (!c.env.INTUIT_CLIENT_ID || !c.env.INTUIT_CLIENT_SECRET) {
     return c.json({ status: 'not_configured' });
   }
   const assertion = c.get('serviceAssertion')!;
-  const state = await createOAuthState(c.env, `svc:${assertion.sub}`);
+  const body = await c.req.json().catch(() => ({})) as { connectionId?: unknown; accountingEntityId?: unknown; returnUrl?: unknown };
+  const connectionId = typeof body.connectionId === 'string' && body.connectionId ? body.connectionId : undefined;
+  const externalConnectionKey = typeof body.accountingEntityId === 'string' && body.accountingEntityId ? body.accountingEntityId : undefined;
+  const returnUrl = typeof body.returnUrl === 'string' && body.returnUrl ? body.returnUrl : undefined;
+
+  const state = await createOAuthState(c.env, `svc:${assertion.sub}`, { connectionId, externalConnectionKey, returnUrl });
   const redirectUri = `${getBaseUrl(c)}/api/qbo/callback`;
   const url = buildAuthorizeUrl(c.env, redirectUri, state);
+  // Flat { status, url } — unchanged shape. MiCasaCRM's existing
+  // financeClient.ts/finance.js Settings-tab "Connect QuickBooks" button
+  // already relays this exact response today (res.data.url); nesting it
+  // under a new `data` key here would silently break that live code path.
   return c.json({ status: 'ok', url });
 });
 
+// connectionId is optional for the same reason: omitted, this falls back
+// to the old single-connection behavior (disconnect "the" connection, if
+// exactly one exists) via requireConnectedRealm's own backward-compatible
+// resolution — no existing caller breaks. When present, it disconnects
+// exactly that connection and nothing else, per Part 22 (no cross-company
+// fallback).
 internalRoutes.post('/oauth/disconnect', requireServicePermission('finance.oauth.disconnect'), async c => {
   const assertion = c.get('serviceAssertion')!;
-  const repo = new TokenRepository(c.env);
-  const realmId = await repo.getActiveRealmId();
-  if (!realmId) return c.json({ success: true, message: 'Already disconnected.' });
+  const body = await c.req.json().catch(() => ({})) as { connectionId?: unknown };
+  const connectionId = typeof body.connectionId === 'string' && body.connectionId ? body.connectionId : undefined;
 
-  await disconnectRealm(c.env, realmId);
-  await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: realmId, metadata: { callerEmail: assertion.sub } });
+  if (connectionId) {
+    const disconnected = await disconnectConnectionById(c.env, connectionId);
+    if (!disconnected) return c.json({ error: 'Connection not found' }, 404);
+    await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: connectionId, metadata: { callerEmail: assertion.sub, connectionId } });
+    return c.json({ success: true });
+  }
+
+  // Stage 3 fix: this previously called TokenRepository.getActiveRealmId()
+  // directly, which picks "whichever connection was updated most recently"
+  // even with 2+ connections — silently disconnecting the wrong company
+  // on an ambiguous no-connectionId request, despite this route's own
+  // comment above claiming it already deferred to requireConnectedRealm's
+  // fail-closed resolution. It didn't; now it genuinely does.
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ success: true, message: 'Already disconnected.' });
+
+  await disconnectRealm(c.env, scope.realmId);
+  await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: scope.realmId, metadata: { callerEmail: assertion.sub } });
   return c.json({ success: true });
+});
+
+// --- Multi-company connection management (Admin Integrations Center) ---
+// Admin-only on the CRM side (integrations.view/quickbooks.test), embedded
+// here as finance.integrations.manage in the signed service assertion —
+// see MiCasaCRM-workers/src/lib/permissions.ts. Never returns a token.
+internalRoutes.get('/connections', requireServicePermission('finance.integrations.manage'), async c => {
+  const repo = new TokenRepository(c.env);
+  const connections = await repo.listConnections();
+  const data = await Promise.all(
+    connections.map(async conn => ({
+      ...conn,
+      companyName: conn.status === 'connected' ? await getCompanyInfo(c.env, conn.realmId).then(r => r.companyName).catch(() => null) : null
+    }))
+  );
+  return c.json({ status: 'ok', data });
+});
+
+internalRoutes.get('/connections/:connectionId', requireServicePermission('finance.integrations.manage'), async c => {
+  const repo = new TokenRepository(c.env);
+  const summary = (await repo.listConnections()).find(conn => conn.connectionId === c.req.param('connectionId'));
+  if (!summary) return c.json({ error: 'Connection not found' }, 404);
+  const companyName = summary.status === 'connected' ? await getCompanyInfo(c.env, summary.realmId).then(r => r.companyName).catch(() => null) : null;
+  return c.json({ status: 'ok', data: { ...summary, companyName } });
+});
+
+// Read-only CompanyInfo call — never creates/updates/deletes QuickBooks
+// data (Part 19). Records a safe last_failure_at marker on the connection
+// row when the call fails, so Integration Health can show "last failure"
+// without ever storing the failure detail itself.
+internalRoutes.post('/connections/:connectionId/test', requireServicePermission('finance.integrations.manage'), async c => {
+  const connectionId = c.req.param('connectionId');
+  const repo = new TokenRepository(c.env);
+  const connection = await repo.getConnectionById(connectionId);
+  if (!connection) return c.json({ error: 'Connection not found' }, 404);
+
+  try {
+    const { companyName } = await getCompanyInfo(c.env, connection.realmId);
+    return c.json({ status: 'ok', data: { companyName, testedAt: Date.now() } });
+  } catch (e) {
+    await repo.recordFailure(connectionId);
+    console.error('[internal ERROR] connection test failed:', e instanceof Error ? e.name : 'unknown');
+    return c.json({ errorCategory: 'test_failed' }, 502);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1402,7 +1596,8 @@ internalRoutes.post('/chat', requireServicePermission('finance.assistant.chat'),
   const userContent = messages[messages.length - 1]?.content || '';
   const userMsgLower = userContent.toLowerCase();
 
-  const realmId = await requireConnectedRealm(c);
+  const scope = await requireConnectedRealm(c);
+  const realmId = scope?.realmId ?? null;
   let customerNames: string[] = [];
   let customerRates: Record<string, number> = {};
   let customerSection: string;

@@ -8,6 +8,7 @@ import { createTestEnv } from './helpers/testEnv';
 import { signTestAssertion } from './helpers/signAssertion';
 import { TokenRepository, type TokenBundle } from '../src/lib/tokenRepository';
 import { listAuditLog } from '../src/lib/auditLog';
+import { sha256Hex } from '../src/lib/crypto';
 
 const BASE = 'https://test.example.com/internal';
 
@@ -26,12 +27,29 @@ async function connectRealm(env: ReturnType<typeof createTestEnv>) {
     refresh_token_expires_at: now + 1_000_000_000,
     realm_id: realmId
   };
-  await new TokenRepository(env).upsertConnection(realmId, bundle);
+  await new TokenRepository(env).upsertConnection(realmId, realmId, null, bundle);
   return realmId;
 }
 
 function token(secret: string, permissions: string[], sub = 'staff@example.com') {
   return signTestAssertion(secret, { sub, org: 'micasa', role: 'staff', permissions });
+}
+
+// Mirrors src/routes/internal.ts's /invoices/prepare — inserts an
+// invoice_preparation row with the same verification_hash algorithm
+// (payloadHashFor's sha256(JSON.stringify(...))) so tests that only care
+// about /invoices/create's own behavior don't need to round-trip through
+// a full /invoices/prepare call to get a valid preparationId.
+async function preparedBatch(env: ReturnType<typeof createTestEnv>, connectionId: string, billingPeriod: string, proposed: unknown[]): Promise<string> {
+  const preparationId = crypto.randomUUID();
+  const now = Date.now();
+  const verificationHash = await sha256Hex(JSON.stringify({ connectionId, billingPeriod, proposed }));
+  await env.DB.prepare(
+    `INSERT INTO invoice_preparation (preparation_id, connection_id, billing_period, created_by, created_at, expires_at, verification_hash) VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(preparationId, connectionId, billingPeriod, 'admin@example.com', now, now + 600_000, verificationHash)
+    .run();
+  return preparationId;
 }
 
 afterEach(() => {
@@ -366,7 +384,9 @@ describe('POST /internal/invoices/create', () => {
 
   it('re-verifies against fresh QuickBooks state instead of trusting a stale client-supplied preview row', async () => {
     const env = createTestEnv();
-    await connectRealm(env);
+    const connectionId = await connectRealm(env);
+    const preview = [{ customerId: 'c-range', customerName: 'Patricia Range', amount: 10500, invoiceDate: '2026-07-20', dueDate: '2026-08-01' }];
+    const preparationId = await preparedBatch(env, connectionId, '2026-07', preview);
     const created: unknown[] = [];
     vi.stubGlobal(
       'fetch',
@@ -396,7 +416,8 @@ describe('POST /internal/invoices/create', () => {
         body: JSON.stringify({
           confirm: true,
           idempotencyKey: 'stale-check-1',
-          preview: [{ customerId: 'c-range', customerName: 'Patricia Range', amount: 10500, invoiceDate: '2026-07-20', dueDate: '2026-08-01' }]
+          preparationId,
+          preview
         })
       }),
       env

@@ -1458,12 +1458,17 @@ internalRoutes.post('/oauth/disconnect', requireServicePermission('finance.oauth
     return c.json({ success: true });
   }
 
-  const repo = new TokenRepository(c.env);
-  const realmId = await repo.getActiveRealmId();
-  if (!realmId) return c.json({ success: true, message: 'Already disconnected.' });
+  // Stage 3 fix: this previously called TokenRepository.getActiveRealmId()
+  // directly, which picks "whichever connection was updated most recently"
+  // even with 2+ connections — silently disconnecting the wrong company
+  // on an ambiguous no-connectionId request, despite this route's own
+  // comment above claiming it already deferred to requireConnectedRealm's
+  // fail-closed resolution. It didn't; now it genuinely does.
+  const scope = await requireConnectedRealm(c);
+  if (!scope) return c.json({ success: true, message: 'Already disconnected.' });
 
-  await disconnectRealm(c.env, realmId);
-  await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: realmId, metadata: { callerEmail: assertion.sub } });
+  await disconnectRealm(c.env, scope.realmId);
+  await recordAuditEvent(c.env, { actor: null, action: 'qbo_disconnected', target: scope.realmId, metadata: { callerEmail: assertion.sub } });
   return c.json({ success: true });
 });
 

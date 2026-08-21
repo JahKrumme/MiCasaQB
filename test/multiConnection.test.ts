@@ -364,4 +364,42 @@ describe('POST /internal/oauth/disconnect — connection-scoped', () => {
     );
     expect(res.status).toBe(404);
   });
+
+  // Stage 3 (Part 58 re-grep audit) caught this route silently falling back
+  // to TokenRepository.getActiveRealmId() — "whichever connection was
+  // updated most recently" — when no connectionId is sent, despite this
+  // route's own comment claiming it already deferred to
+  // requireConnectedRealm's fail-closed resolution. With 2+ connections,
+  // that meant an ambiguous disconnect request could silently disconnect
+  // the WRONG company. Fixed to genuinely use requireConnectedRealm.
+  it('with no connectionId and 2+ connections, never disconnects an arbitrary one — neither connection is touched', async () => {
+    const env = testEnvWithCrm();
+    const repo = new TokenRepository(env);
+    await repo.upsertConnection('conn-towanda', 'realm-A', null, bundle('realm-A'));
+    await repo.upsertConnection('conn-tyler', 'realm-B', null, bundle('realm-B'));
+
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.oauth.disconnect']);
+    const res = await app.fetch(
+      req('/internal/oauth/disconnect', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({}) }),
+      env
+    );
+    expect(res.status).toBe(200);
+    expect(await repo.getConnectionById('conn-towanda')).not.toBeNull();
+    expect(await repo.getConnectionById('conn-tyler')).not.toBeNull();
+  });
+
+  it('with no connectionId and exactly one connection, disconnects it (unchanged legacy behavior)', async () => {
+    const env = testEnvWithCrm();
+    const repo = new TokenRepository(env);
+    await repo.upsertConnection('conn-1', 'realm-1', null, bundle('realm-1'));
+
+    const t = await token(env.FINANCE_INTERNAL_SECRET!, ['finance.oauth.disconnect']);
+    const res = await app.fetch(
+      req('/internal/oauth/disconnect', { method: 'POST', headers: { 'X-Service-Assertion': t, 'Content-Type': 'application/json' }, body: JSON.stringify({}) }),
+      env
+    );
+    expect(res.status).toBe(200);
+    const connection = await repo.getConnectionById('conn-1');
+    expect(connection).toBeNull();
+  });
 });

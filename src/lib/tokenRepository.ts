@@ -134,10 +134,12 @@ export class TokenRepository {
 
   /**
    * Returns the realm_id of the single active connection, if any — kept
-   * only for the unchanged staff-facing flow in src/routes/qbo.ts, which
-   * has no connection_id concept of its own. Never used by
-   * src/routes/internal.ts (the CRM-facing surface), which always resolves
-   * an explicit connection_id via resolveConnection() in that file.
+   * only for the unchanged legacy staff-facing surface (src/routes/qbo.ts,
+   * qboApi.ts, chat.ts — session-cookie-authenticated, predates the CRM
+   * integration, has no connection_id concept of its own; see
+   * docs/QUICKBOOKS_MULTI_COMPANY.md). Never used by src/routes/internal.ts
+   * (the CRM-facing surface), which always resolves an explicit
+   * connection_id via requireConnectedRealm() in that file.
    */
   async getActiveRealmId(): Promise<string | null> {
     const row = await this.db.prepare(`SELECT realm_id FROM qbo_connections WHERE status = 'connected' ORDER BY updated_at DESC LIMIT 1`).first<{ realm_id: string }>();
